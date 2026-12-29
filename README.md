@@ -40,7 +40,7 @@ Lobby (QR-Code, Selfie freiwillig) → Intro (Titel, Spieler einzeln vorgestellt
 
 - Denselben QR-Code scannen → „Spielleiter“ → Passwort `12345` (Schutz gegen versehentliches Einloggen, kein echter Zugriffsschutz)
 - **Live:** Hauptknopf, aktuelle Frage mit Lösung, Notiz, Antworten, Richtig/Falsch beim Buzzern, Freitext abhaken
-- **Ablauf:** alle Spiele und Fragen, direkt zu einer Frage springen oder ein Spiel (neu) starten
+- **Ablauf:** alle Spiele und Fragen, zu einer Frage springen (▶) oder eine gewertete wiederholen (↻, ersetzt die alte Wertung), Spiel (neu) starten
 - **Punkte:** Punkte, Richtige, Finalwerte korrigieren, Joker zurückgeben, Spieler entfernen
 - **Mehr:** Pause, +10 s, Antworten schließen, Überspringen, Rückgängig, Ton, Intro überspringen, QR-Code am TV
 - Solange ein Spielleiter-Handy verbunden ist, blendet der TV seine Steuerleiste aus (Maus bewegen oder H)
