@@ -211,6 +211,11 @@ function questionCard(v) {
 
 // ---------------------------------------------------------------- Ablauf
 
+function jumpText(q, name, done) {
+  return (q.played ? `${name} wiederholen? Die neue Wertung ersetzt die alte. Überspringen behält die alte.` : `Zu ${name} springen?`)
+    + (done ? ' Der Spielsieg wird zurückgenommen und am Spielende neu vergeben.' : '');
+}
+
 function flowTab(v) {
   const f = v.flow;
   const cur = f.current || {};
@@ -221,8 +226,8 @@ function flowTab(v) {
       g.done ? `data-confirm="„${esc(g.title)}“ wurde schon gespielt. Ergebnis zurücksetzen und neu starten?"` : `data-confirm="Spiel „${esc(g.title)}“ starten?"`);
     const qs = g.questions.length ? `<ol class="gm-qlist">${g.questions.map(q => {
       const here = isCur && cur.qi === q.qi && (v.phase === 'q' || v.phase === 'reveal');
-      return `<li class="${here ? 'here' : ''}"><span class="qi">${q.icon}</span><span class="qt">${esc(q.label)}</span>
-        ${here ? '<span class="gm-st live">jetzt</span>' : btn('gotoQuestion', '▶', 'tiny', { g: g.idx, qi: q.qi }, `data-confirm="Zu Frage ${q.qi + 1} von „${esc(g.title)}“ springen?${g.done ? ' Das Spielergebnis wird zurückgesetzt.' : ''}"`)}</li>`;
+      return `<li class="${here ? 'here' : ''}"><span class="qi">${q.icon}</span><span class="qt">${esc(q.label)}</span>${q.played ? '<span class="gm-st done">gewertet</span>' : ''}
+        ${here ? '<span class="gm-st live">jetzt</span>' : btn('gotoQuestion', q.played ? '↻' : '▶', 'tiny', { g: g.idx, qi: q.qi }, `data-confirm="${jumpText(q, `Frage ${q.qi + 1} von „${esc(g.title)}“`, g.done)}"`)}</li>`;
     }).join('')}</ol>` : '<div class="muted sm">Manuelles Spiel – ohne Fragen</div>';
     const k = String(g.idx);
     const isOpen = openGames.has(k) || (isCur && !closedGames.has(k));
@@ -238,11 +243,11 @@ function flowTab(v) {
       <summary><span class="gm-num">🔥</span><span class="gg-t">${esc(f.final.title)}</span>${isCur ? '<span class="gm-st live">▶ läuft</span>' : f.final.started ? '<span class="gm-st">begonnen</span>' : ''}</summary>
       <div class="gg-body"><ol class="gm-qlist">${f.final.questions.map(q => {
         const here = isCur && cur.qi === q.qi && (v.phase === 'q' || v.phase === 'reveal');
-        return `<li class="${here ? 'here' : ''}"><span class="qi">${q.icon}</span><span class="qt">${esc(q.label)}</span>
-          ${here ? '<span class="gm-st live">jetzt</span>' : btn('gotoQuestion', '▶', 'tiny', { g: 'final', qi: q.qi }, `data-confirm="Zu Finalfrage ${q.qi + 1} springen?"`)}</li>`;
+        return `<li class="${here ? 'here' : ''}"><span class="qi">${q.icon}</span><span class="qt">${esc(q.label)}</span>${q.played ? '<span class="gm-st done">gewertet</span>' : ''}
+          ${here ? '<span class="gm-st live">jetzt</span>' : btn('gotoQuestion', q.played ? '↻' : '▶', 'tiny', { g: 'final', qi: q.qi }, `data-confirm="${jumpText(q, `Finalfrage ${q.qi + 1}`, false)}"`)}</li>`;
       }).join('')}</ol></div></details>`;
   }
-  return `<div class="gm-hint">Antippen klappt ein Spiel auf. ▶ springt direkt zu einer Frage.</div>${games}${fin}`;
+  return `<div class="gm-hint">Antippen klappt ein Spiel auf. ▶ springt zu einer Frage, ↻ wiederholt eine schon gewertete.</div>${games}${fin}`;
 }
 
 // ---------------------------------------------------------------- Punkte

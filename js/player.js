@@ -226,7 +226,7 @@ function renderStatus() {
 function viewKey(v) {
   if (v.phase === 'q' && v.q) {
     const q = v.q;
-    return ['q', q.id, q.answered, q.locked, q.waiting, q.paused, q.out, q.hints ? q.hints.length : '', q.options ? q.options.length : '',
+    return ['q', q.id, q.run, q.answered, q.locked, q.waiting, q.paused, q.out, q.hints ? q.hints.length : '', q.options ? q.options.length : '',
       q.buzz ? q.buzz.name : '', q.usedFifty, q.usedTime, q.jokers ? `${q.jokers.fifty}/${q.jokers.time}` : '-', sentFor, buzzedFor].join('|');
   }
   if (v.phase === 'intro') return ['intro', v.title, v.double ? `${v.double.left}/${v.double.used}` : '', armedDouble].join('|');
@@ -236,14 +236,16 @@ function viewKey(v) {
 }
 
 function onView(v) {
-  const newQ = v.q && (!lastQ || lastQ !== v.q.id);
+  const newQ = v.q && (!lastQ || lastQ !== v.q.run);
   if (v.q) {
     qDeadline = Date.now() + v.q.remaining;
     if (newQ) {
       if (navigator.vibrate) navigator.vibrate(60);
       order = { qid: v.q.id, seq: [] };
+      // neue Runde (auch dieselbe Frage noch einmal): alte Eingaben vergessen
+      sentFor = null; buzzedFor = null; choice = { qid: null, v: null };
     }
-    lastQ = v.q.id;
+    lastQ = v.q.run;
   } else lastQ = null;
   if (v.phase !== 'intro') armedDouble = false;
   view = v;

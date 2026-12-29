@@ -52,6 +52,8 @@ export function createSession(quiz, mode, jokers = {}) {
     phase: 'lobby', showStep: 0, ready: {},
     game: null, q: null, tie: null, final: null, manualTimer: null,
     usedTie: [], champion: null, stats: {},
+    ledger: {},                 // je Frage: was sie an Wertung gebracht hat (für Wiederholungen)
+    stash: {},                  // Zwischenstand verlassener Spiele
   };
 }
 
@@ -63,6 +65,8 @@ export async function startHost(root, makeCode) {
   S.jl = S.jl || {};
   S.ready = S.ready || {};
   S.stats = S.stats || {};
+  S.ledger = S.ledger || {};
+  S.stash = S.stash || {};
   S.gms = {}; // Spielleiter-Handys melden sich nach dem Neuladen mit Passwort neu an
   undoStack = [];
   document.body.classList.add('stage-mode');
@@ -134,6 +138,7 @@ function undo() {
   const gms = S.gms;
   S = JSON.parse(snap.state);
   S.gms = gms;
+  if (S.phase === 'q' && S.q) S.q.run = uid(); // Handys sollen zurückgenommene Antworten neu geben können
   if (S.phase === 'q' && S.q && S.q.start && !S.q.pausedAt) S.q.start += Date.now() - snap.at;
   lastStageKey = null;
   manualSel = new Set();
@@ -278,6 +283,7 @@ function showNext() {
 function openQuestion(src, question, eligible) {
   const waiting = !!(question.media && question.mediaFirst);
   S.q = {
+    run: uid(), // Kennung dieser Runde: Handys erkennen daran eine Wiederholung derselben Frage
     src, question, eligible, answers: {}, start: waiting ? null : Date.now(),
     dur: (Number(question.time) || 20) * 1000, locked: false, result: null,
     fifty: {}, extra: {}, buzz: null, buzzResult: null, lockedOut: [], marks: {}, hintBonus: 0, pausedAt: null,
@@ -352,7 +358,6 @@ function judgeBuzz(right) {
   sfx(right ? 'right' : 'wrong');
   if (q.question.type === 'buzzer') {
     q.buzzResult = right ? 'right' : 'wrong';
-    if (!right) stat(pid).buzzWrong++;
     return reveal();
   }
   if (right) {
@@ -361,7 +366,6 @@ function judgeBuzz(right) {
     return reveal();
   }
   // Hinweis/Bild: falsch geraten -> für diese Frage raus, die anderen raten weiter
-  stat(pid).buzzWrong++;
   q.lockedOut.push(pid);
   q.buzz = null;
   resumeClock();
@@ -530,6 +534,58 @@ function isRight(qu, v) {
   return v === qu.correct;
 }
 
+// ---------------------------------------------------------------- Wertungsprotokoll
+// Jede aufgelöste Frage wird mit ihrer Wirkung gemerkt. Wird sie wiederholt, ersetzt die neue Wertung die alte.
+
+const STAT_KEYS = ['answered', 'correct', 'est', 'buzzRight', 'buzzWrong'];
+
+function revertStats(entry) {
+  Object.entries(entry.stats || {}).forEach(([pid, d]) => {
+    const s = stat(pid);
+    STAT_KEYS.forEach(k => { s[k] = Math.max(0, s[k] - (d[k] || 0)); });
+    if (d.ms != null) { const i = s.ms.indexOf(d.ms); if (i >= 0) s.ms.splice(i, 1); }
+  });
+}
+
+function revertScore(qid) {
+  const e = S.ledger[qid];
+  if (!e) return;
+  if (S.game) Object.entries(e.correct || {}).forEach(([pid, d]) => { S.game.correct[pid] = (S.game.correct[pid] || 0) - d; });
+  if (S.final) ['scores', 'lives'].forEach(k => Object.entries(e[k] || {}).forEach(([pid, d]) => {
+    S.final[k][pid] = Math.max(0, (S.final[k][pid] || 0) - d);
+  }));
+  revertStats(e);
+  delete S.ledger[qid];
+}
+
+const diff = (before, after) => {
+  const out = {};
+  Object.keys(after).forEach(pid => { const d = (after[pid] || 0) - (before[pid] || 0); if (d) out[pid] = d; });
+  return out;
+};
+
+// Verlassenes Spiel merken, damit ein späterer Sprung dorthin die übrigen Richtigen behält
+function stashGame() {
+  if (S.game) S.stash[S.game.idx] = { correct: { ...S.game.correct }, doubled: { ...(S.game.doubled || {}) } };
+}
+
+// Spiel komplett zurücksetzen (Neustart): Siegpunkte, Fragenwertung und gesetzte Verdoppeln-Joker
+function resetGame(idx) {
+  revokeResult(idx);
+  const state = S.game && S.game.idx === idx ? S.game : S.stash[idx];
+  Object.keys((state && state.doubled) || {}).forEach(pid => { if (S.jl[pid]) S.jl[pid].double = (S.jl[pid].double || 0) + 1; });
+  S.quiz.games[idx].questions.forEach(q => { if (S.ledger[q.id]) { revertStats(S.ledger[q.id]); delete S.ledger[q.id]; } });
+  delete S.stash[idx];
+  if (S.game && S.game.idx === idx) S.game = null;
+}
+
+// Vorrundenpunkte sind der Vorsprung im Finale: Änderungen nach dessen Beginn mitziehen
+function shiftHeadStart(pid, d) {
+  if (!S.final || !S.quiz.final.headStart || S.final.scores[pid] === undefined) return;
+  const k = S.quiz.final.winMode === 'elimination' ? 'lives' : 'scores';
+  S.final[k][pid] = Math.max(0, (S.final[k][pid] || 0) + d);
+}
+
 function reveal() {
   const q = S.q, qu = q.question;
   q.locked = true;
@@ -550,20 +606,37 @@ function reveal() {
     winners = Object.entries(q.answers).filter(([, a]) => isRight(qu, a.v)).map(([pid]) => pid);
   }
   q.result = { winners, penalty: qu.type === 'buzzer' && q.buzzResult === 'wrong' ? [q.buzz] : [] };
+  const scored = q.src === 'game' || q.src === 'final';
+  if (scored) revertScore(qu.id); // Wiederholung: alte Wertung dieser Frage zurücknehmen
+  const before = {
+    correct: S.game ? { ...S.game.correct } : {},
+    scores: S.final ? { ...S.final.scores } : {},
+    lives: S.final ? { ...S.final.lives } : {},
+  };
   // Statistik
-  Object.keys(q.answers).forEach(pid => { stat(pid).answered++; });
+  const sd = {};
+  const add = (pid, k) => { sd[pid] = sd[pid] || {}; sd[pid][k] = (sd[pid][k] || 0) + 1; stat(pid)[k]++; };
+  Object.keys(q.answers).forEach(pid => add(pid, 'answered'));
   winners.forEach(pid => {
-    const s = stat(pid);
-    s.correct++;
-    if (q.answers[pid] && q.answers[pid].ms != null) s.ms.push(q.answers[pid].ms);
-    if (qu.type === 'estimate') s.est++;
-    if (isBuzzType(qu)) s.buzzRight++;
+    add(pid, 'correct');
+    if (q.answers[pid] && q.answers[pid].ms != null) { sd[pid].ms = q.answers[pid].ms; stat(pid).ms.push(q.answers[pid].ms); }
+    if (qu.type === 'estimate') add(pid, 'est');
+    if (isBuzzType(qu)) add(pid, 'buzzRight');
   });
+  [...q.lockedOut, ...q.result.penalty].forEach(pid => add(pid, 'buzzWrong'));
   if (q.src === 'game') {
     winners.forEach(pid => { S.game.correct[pid] = (S.game.correct[pid] || 0) + 1; });
     q.result.penalty.forEach(pid => { S.game.correct[pid] = (S.game.correct[pid] || 0) - 1; });
   }
   if (q.src === 'final') applyFinal(q, winners);
+  if (scored) {
+    S.ledger[qu.id] = {
+      correct: q.src === 'game' ? diff(before.correct, S.game.correct) : {},
+      scores: q.src === 'final' ? diff(before.scores, S.final.scores) : {},
+      lives: q.src === 'final' ? diff(before.lives, S.final.lives) : {},
+      stats: sd,
+    };
+  }
   S.phase = 'reveal';
   update();
 }
@@ -580,7 +653,11 @@ function afterReveal() {
 function revokeResult(idx) {
   const r = S.results[idx];
   if (!r) return;
-  r.winners.forEach(pid => { S.totals[pid] = Math.max(0, (S.totals[pid] || 0) - (r.pts ? r.pts[pid] : r.points)); });
+  r.winners.forEach(pid => {
+    const p = r.pts ? r.pts[pid] : r.points;
+    S.totals[pid] = Math.max(0, (S.totals[pid] || 0) - p);
+    shiftHeadStart(pid, -p);
+  });
   S.results[idx] = null;
   S.finished = false;
   S.champion = null;
@@ -588,7 +665,9 @@ function revokeResult(idx) {
 
 function startGame(idx) {
   if (!S.quiz.games[idx]) return;
-  if (S.results[idx]) revokeResult(idx);
+  resetGame(idx);
+  stashGame();
+  S.finished = false; S.champion = null;
   S.prevTotals = { ...S.totals };
   S.game = { idx, qi: -1, correct: {}, standings: null, doubled: {} };
   S.tie = null; S.q = null; S.manualTimer = null;
@@ -614,19 +693,24 @@ function nextGameQuestion() {
 function gotoQuestion(g, qi) {
   stopMedia();
   if (g === 'final') {
-    if (!S.quiz.final.enabled || !S.quiz.final.questions[qi]) return;
+    if (!S.quiz.final.enabled || !S.quiz.final.questions[qi] || qi >= finalLimit()) return;
     if (!S.final) initFinalState();
+    stashGame();
     S.game = null; S.tie = null;
+    S.finished = false; S.champion = null;
     S.final.qi = qi - 1;
     return nextFinalQuestion();
   }
   const game = S.quiz.games[g];
   if (!game || game.type !== 'quiz' || !game.questions[qi]) return;
+  revokeResult(g); // Sieg wird am Spielende neu vergeben
+  S.finished = false; S.champion = null;
   if (!S.game || S.game.idx !== g) {
-    if (S.results[g]) revokeResult(g);
-    S.prevTotals = { ...S.totals };
-    S.game = { idx: g, qi: -1, correct: {}, standings: null, doubled: {} };
+    stashGame();
+    const old = S.stash[g] || {};
+    S.game = { idx: g, qi: -1, correct: { ...(old.correct || {}) }, standings: null, doubled: { ...(old.doubled || {}) } };
   }
+  S.prevTotals = { ...S.totals };
   S.tie = null;
   S.game.qi = qi - 1;
   nextGameQuestion();
@@ -646,7 +730,12 @@ function awardGame(winners) {
   const base = Number(g.points) || 0;
   const dbl = S.game.doubled || {};
   const pts = {};
-  winners.forEach(pid => { pts[pid] = base * (dbl[pid] ? 2 : 1); S.totals[pid] = (S.totals[pid] || 0) + pts[pid]; });
+  revokeResult(S.game.idx); // nie doppelt vergeben
+  winners.forEach(pid => {
+    pts[pid] = base * (dbl[pid] ? 2 : 1);
+    S.totals[pid] = (S.totals[pid] || 0) + pts[pid];
+    shiftHeadStart(pid, pts[pid]);
+  });
   S.results[S.game.idx] = { winners, points: base, pts, doubled: Object.keys(dbl) };
   S.lastWinners = winners;
   S.tie = null;
@@ -708,6 +797,7 @@ function initFinalState() {
 
 function startFinal() {
   if (!S.final) initFinalState(); // nach einem Sprung zurück bleibt der Finalstand erhalten
+  stashGame();
   S.game = null; S.tie = null; S.q = null;
   S.phase = 'finalIntro';
   update();
@@ -723,8 +813,11 @@ function nextFinalQuestion() {
   const f = S.quiz.final;
   S.final.qi++;
   if (S.final.qi >= finalLimit()) return finalOutOfQuestions();
-  const eligible = f.winMode === 'elimination' ? alive() : pids();
-  openQuestion('final', f.questions[S.final.qi], eligible);
+  const qu = f.questions[S.final.qi];
+  // Wiederholung im Leben-Modus: Wer genau hier ein Leben verlor, darf wieder mitspielen
+  const lost = (S.ledger[qu.id] || {}).lives || {};
+  const eligible = f.winMode === 'elimination' ? pids().filter(pid => (S.final.lives[pid] || 0) > 0 || lost[pid] < 0) : pids();
+  openQuestion('final', qu, eligible);
 }
 
 function applyFinal(q, winners) {
@@ -924,7 +1017,7 @@ function viewFor(pid) {
         const removed = q.fifty[pid] || [];
         const buzzT = isBuzzType(qu);
         v.q = {
-          id: qu.id, type: qu.type, text: qu.text, unit: qu.unit || '',
+          id: qu.id, run: q.run, type: qu.type, text: qu.text, unit: qu.unit || '',
           input: isTextType(qu) ? 'text' : buzzT ? 'buzz' : qu.type,
           options: qu.type === 'mc' ? qu.options.map((t, i) => ({ i, t })).filter(o => String(o.t).trim() && !removed.includes(o.i)) : null,
           items: qu.type === 'order' ? q.shuffle.map(i => ({ i, t: qu.items[i] })) : null,
@@ -1691,9 +1784,9 @@ function gmFlow() {
     games: S.quiz.games.map((g, i) => ({
       idx: i, title: g.title, type: g.type, points: g.points, done: !!S.results[i],
       winner: S.results[i] ? listNames(S.results[i].winners) : null,
-      questions: g.type === 'quiz' ? g.questions.map((q, qi) => ({ qi, label: questionLabel(q), icon: TYPE_ICONS[q.type] })) : [],
+      questions: g.type === 'quiz' ? g.questions.map((q, qi) => ({ qi, label: questionLabel(q), icon: TYPE_ICONS[q.type], played: !!S.ledger[q.id] })) : [],
     })),
-    final: S.quiz.final.enabled ? { title: S.quiz.final.title || 'Finale', started: !!S.final, questions: S.quiz.final.questions.map((q, qi) => ({ qi, label: questionLabel(q), icon: TYPE_ICONS[q.type] })) } : null,
+    final: S.quiz.final.enabled ? { title: S.quiz.final.title || 'Finale', started: !!S.final, questions: S.quiz.final.questions.slice(0, finalLimit()).map((q, qi) => ({ qi, label: questionLabel(q), icon: TYPE_ICONS[q.type], played: !!S.ledger[q.id] })) } : null,
   };
 }
 
