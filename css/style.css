@@ -353,6 +353,8 @@ body.gm-on.show-bar .controls { transform: none; }
 .tile .w { width: 100%; max-height: 2.6em; overflow: hidden; font-size: max(11px, 1.05cqw); font-weight: 700; line-height: 1.2; margin-top: .4cqh; }
 .tile .w2 { font-size: max(10px, .95cqw); color: var(--c); font-weight: 700; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile .t-av .av { font-size: max(14px, 1.5cqw); }
+.tile.tied { --c: var(--accent-l); }
+.tile.tied .t-av { display: flex; justify-content: center; gap: .4cqw; }
 .tile .pts { position: absolute; top: .5cqw; right: .8cqw; font-size: max(10px, .85cqw); color: var(--muted); }
 .tile.next { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(234,166,42,.2), 0 0 3cqw rgba(234,166,42,.3); animation: glow 2s ease-in-out infinite; }
 .tile.done { cursor: default; border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, rgba(14,18,23,.85)); }
