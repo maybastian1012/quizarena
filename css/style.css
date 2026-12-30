@@ -365,8 +365,9 @@ body.gm-on.show-bar .controls { transform: none; }
 .srow { display: grid; grid-template-columns: 1.8em 1fr auto; align-items: center; gap: .5em; padding: .45em .6em; border-radius: .8cqw;
   background: rgba(255,255,255,.04); font-size: max(13px, 1.45cqw); font-weight: 700; }
 .srow .rk { color: var(--muted); }
-.srow .nm { display: flex; align-items: center; gap: .45em; min-width: 0; }
-.srow .cn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srow .nm { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: .2em .45em; min-width: 0; }
+.srow .cn { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; line-height: 1.2; }
+.srow .jks { grid-column: 2; margin-left: 0; }
 .srow .sv { display: flex; align-items: center; gap: 6px; }
 .srow .val { font-variant-numeric: tabular-nums; font-size: 1.15em; min-width: 1.4em; text-align: right; }
 .srow .adj { display: none; gap: 4px; }
