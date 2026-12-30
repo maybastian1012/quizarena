@@ -8,7 +8,6 @@ export function esc(s) {
 }
 
 export const PLAYER_COLORS = ['#ff5d73', '#4cc9f0', '#ffd23f', '#7bd389', '#c77dff', '#ff9f43', '#2ec4b6', '#f72585', '#a0c4ff', '#e9c46a', '#90be6d', '#ff7aa2'];
-export const OPTION_COLORS = ['#b8323f', '#2463a8', '#c98a12', '#1f8a5b'];
 export const OPTION_LETTERS = ['A', 'B', 'C', 'D'];
 
 export function toast(msg, ms = 2600) {

@@ -3,9 +3,9 @@ import { kvGet, kvSet, kvDel } from './store.js';
 import { createHost } from './net.js';
 import {
   correctText, formatNumber, uid, orderIndices, JOKERS, isBuzzType, isTextType, textMatches, hiloHigher,
-  filledHints, QUESTION_TYPES, TYPE_ICONS, questionLabel,
+  filledHints, QUESTION_TYPES, TYPE_ICONS, questionLabel, yearTol,
 } from './model.js';
-import { $, $$, esc, toast, confetti, avatar, fitText, PLAYER_COLORS, OPTION_COLORS, OPTION_LETTERS } from './ui.js';
+import { $, $$, esc, toast, confetti, avatar, fitText, PLAYER_COLORS, OPTION_LETTERS } from './ui.js';
 import { hydrateMedia } from './media.js';
 import { sfx, isMuted, toggleMute, unlockAudio } from './sfx.js';
 
@@ -23,11 +23,14 @@ let keyHandler = null;
 let lastTick = null;
 let manualEndPlayed = false;
 let lastHints = -1;     // zuletzt angezeigte Zahl an Hinweisen
+let lastTol = -1;       // Jahreszahl: zuletzt angezeigter Spielraum
 let previewMode = false;
 
+const TIMER_S = 30;      // Timer einer Frage, startet erst auf Knopfdruck
 const EXTRA_MS = 10000;  // Zusatzzeit-Joker
+const YEAR_ENTRY_MS = 20000; // Zeit zum Eintippen nach dem Buzzern
 const GRACE_MS = 400;    // Toleranz für Antworten kurz vor Schluss
-const SUSPENSE_S = 1.9;  // Dauer des 3-2-1 vor der Auflösung (nur Optik)
+const SUSPENSE_S = 1;    // kurze Pause, bevor die Auflösung schrittweise erscheint (nur Optik)
 const GM_PASSWORD = '12345'; // Schutz vor versehentlichem Spielleiter-Login (kein echter Zugriffsschutz)
 const UNDO_MAX = 25;
 let undoStack = [];      // Schnappschüsse für „Rückgängig“ (nur im Speicher)
@@ -47,7 +50,7 @@ export function createSession(quiz, mode, jokers = {}) {
     players: {}, order: [], kicked: {},
     totals: {},                 // Spielpunkte aus den Vorrunden
     results: quiz.games.map(() => null),
-    jokerCfg: { double: jokers.double || 0, fifty: jokers.fifty || 0, time: jokers.time || 0 },
+    jokerCfg: Object.fromEntries(Object.keys(JOKERS).map(k => [k, jokers[k] || 0])),
     jl: {},                     // verbleibende Joker je Spieler
     phase: 'lobby', showStep: 0, ready: {},
     game: null, q: null, tie: null, final: null, manualTimer: null,
@@ -61,7 +64,12 @@ export async function startHost(root, makeCode) {
   S = await kvGet('session');
   if (!S) { location.hash = ''; return; }
   if (!S.code) { S.code = makeCode(); save(); }
-  S.jokerCfg = S.jokerCfg || { double: 0, fifty: 0, time: 0 };
+  S.jokerCfg = { ...Object.fromEntries(Object.keys(JOKERS).map(k => [k, 0])), ...(S.jokerCfg || {}) };
+  if (S.q) {
+    ['steal', 'block', 'boost', 'used'].forEach(k => { S.q[k] = S.q[k] || {}; });
+    S.q.guesses = S.q.guesses || [];
+    if (S.q.yearBy) S.q.yearBy = Date.now() + YEAR_ENTRY_MS;
+  }
   S.jl = S.jl || {};
   S.ready = S.ready || {};
   S.stats = S.stats || {};
@@ -87,8 +95,10 @@ export async function startHost(root, makeCode) {
     else if (k === 'm') command('mute');
     else if (k === 'h') { barPinned = !barPinned; showBar(); }
     else if (k === 'z' && (e.ctrlKey || e.metaKey)) command('undo');
-    else if (k === 'r' && buzzPending()) command('buzzRight');
+    else if (k === 'r' && buzzPending() && !yearEntry()) command('buzzRight');
     else if (k === 'x' && buzzPending()) command('buzzWrong');
+    else if (k === 't') command('timer');
+    else if (k === 's') command('steps');
   };
   document.addEventListener('keydown', keyHandler);
   document.addEventListener('click', unlockAudio, { once: true });
@@ -139,7 +149,8 @@ function undo() {
   S = JSON.parse(snap.state);
   S.gms = gms;
   if (S.phase === 'q' && S.q) S.q.run = uid(); // Handys sollen zurückgenommene Antworten neu geben können
-  if (S.phase === 'q' && S.q && S.q.start && !S.q.pausedAt) S.q.start += Date.now() - snap.at;
+  if (S.q && S.q.yearBy) S.q.yearBy = Date.now() + YEAR_ENTRY_MS;
+  if (S.phase === 'q' && S.q && !S.q.pausedAt) shiftClocks(Date.now() - snap.at);
   lastStageKey = null;
   manualSel = new Set();
   toast('↶ Rückgängig gemacht');
@@ -166,12 +177,17 @@ function chip(pid, extra = '', suffix = '') {
 function nextUnplayed() { return S.results.findIndex(r => !r); }
 function rankedByTotals() { return pids().slice().sort((a, b) => (S.totals[b] || 0) - (S.totals[a] || 0)); }
 
-// Zeitfenster einer Frage (mit Zusatzzeit-Joker und Pause)
+// Uhren einer Frage: start = Antworten offen, tStart = Timer läuft, sStart = Zeitstrahl (Spielraum) läuft.
+// Timer und Zeitstrahl startet der Spielleiter. Ohne Timer gibt es kein Zeitlimit.
+function shiftClocks(ms) { ['start', 'tStart', 'sStart'].forEach(k => { if (S.q[k]) S.q[k] += ms; }); }
+const clockRuns = q => !!(q.tStart || q.sStart || ['hint', 'reveal'].includes(q.question.type));
 const nowQ = () => (S.q && S.q.pausedAt) || Date.now();
-const qEnd = () => S.q.start + S.q.dur;
+const qEnd = () => (S.q.tStart ? S.q.tStart + S.q.dur : Infinity);
 const endFor = pid => qEnd() + ((S.q.extra && S.q.extra[pid]) || 0);
 const openFor = pid => !!(S.q && S.q.start && !S.q.locked && nowQ() <= endFor(pid) + GRACE_MS);
 const buzzPending = () => !!(S && S.phase === 'q' && S.q && S.q.buzz && !S.q.buzzResult);
+const yearEntry = () => buzzPending() && S.q.question.type === 'year';
+const curTol = () => yearTol(S.q.question, S.q.sStart ? nowQ() - S.q.sStart : 0);
 
 function hintsShown() {
   const q = S.q;
@@ -250,7 +266,7 @@ function onMessage(pid, msg) {
   }
   if (msg.t === 'answer') handleAnswer(pid, msg.qid, msg.value);
   if (msg.t === 'buzz') handleBuzz(pid, msg.qid);
-  if (msg.t === 'joker') handleJoker(pid, msg.kind, msg.qid);
+  if (msg.t === 'joker') handleJoker(pid, msg.kind, msg.qid, msg.target);
   if (msg.t === 'ready' && S.phase === 'rehearsal' && S.players[pid]) { S.ready[pid] = true; sfx('join'); update(); }
   if (msg.t === 'photo' && S.players[pid] && typeof msg.photo === 'string' && msg.photo.startsWith('data:image/') && msg.photo.length < 120000) {
     S.players[pid].photo = msg.photo; update();
@@ -280,17 +296,25 @@ function showNext() {
 
 // ---------------------------------------------------------------- Fragen
 
-function openQuestion(src, question, eligible) {
-  const waiting = !!(question.media && question.mediaFirst);
-  S.q = {
+function blankQ(src, question, eligible, start) {
+  return {
     run: uid(), // Kennung dieser Runde: Handys erkennen daran eine Wiederholung derselben Frage
-    src, question, eligible, answers: {}, start: waiting ? null : Date.now(),
-    dur: (Number(question.time) || 20) * 1000, locked: false, result: null,
+    src, question, eligible, answers: {}, start,
+    tStart: null, sStart: null,
+    dur: (question.type === 'round' ? Number(question.time) || 0 : TIMER_S) * 1000, locked: false, result: null,
     fifty: {}, extra: {}, buzz: null, buzzResult: null, lockedOut: [], marks: {}, hintBonus: 0, pausedAt: null,
+    steal: {}, block: {}, boost: {}, used: {}, guesses: [], yearBy: null,
     shuffle: question.type === 'order' ? shuffle(orderIndices(question)) : null,
   };
+}
+
+function openQuestion(src, question, eligible) {
+  // Runden warten auf den Spielleiter (Timer startet er selbst), Medienfragen auf das Ende des Clips
+  const waiting = question.type === 'round' || !!(question.media && question.mediaFirst);
+  S.q = blankQ(src, question, eligible, waiting ? null : Date.now());
   lastTick = null;
   lastHints = -1;
+  lastTol = -1;
   S.phase = 'q';
   if (!waiting) sfx('start');
   update();
@@ -299,7 +323,31 @@ function openQuestion(src, question, eligible) {
 function releaseAnswers() {
   if (S.phase !== 'q' || !S.q || S.q.start) return;
   S.q.start = Date.now();
+  if (S.q.question.type === 'round' && S.q.dur) S.q.tStart = S.q.start;
   sfx('start');
+  update();
+}
+
+const canStartTimer = () => !!(S.phase === 'q' && S.q && S.q.start && !S.q.locked && !S.q.tStart && S.q.question.type !== 'round');
+const canStartSteps = () => !!(S.phase === 'q' && S.q && S.q.start && !S.q.locked && !S.q.sStart && S.q.question.type === 'year');
+
+function startTimer() {
+  if (!canStartTimer()) return;
+  pushUndo('timer');
+  S.q.tStart = nowQ();
+  lastTick = null;
+  sfx('start');
+  banner(`⏱ Noch ${TIMER_S} Sekunden!`);
+  update();
+}
+
+// Jahreszahl: ab jetzt wächst der Spielraum
+function startSteps() {
+  if (!canStartSteps()) return;
+  pushUndo('steps');
+  S.q.sStart = nowQ();
+  lastTol = curTol();
+  sfx('join');
   update();
 }
 
@@ -312,16 +360,26 @@ function lockQuestion(sound = true) {
 }
 
 function resumeClock() {
-  if (S.q && S.q.pausedAt) { S.q.start += Date.now() - S.q.pausedAt; S.q.pausedAt = null; }
+  if (S.q && S.q.pausedAt) { shiftClocks(Date.now() - S.q.pausedAt); S.q.pausedAt = null; }
 }
 
 function handleAnswer(pid, qid, value) {
   const q = S.q;
-  if (S.phase !== 'q' || !q || q.question.id !== qid || isBuzzType(q.question)) return;
+  if (S.phase !== 'q' || !q || q.question.id !== qid) return;
+  if (q.question.type === 'year') return handleYear(pid, value);
+  if (isBuzzType(q.question) || q.question.type === 'round') return;
   if (!q.eligible.includes(pid) || q.answers[pid] || !openFor(pid)) return;
   const qu = q.question;
   let v = value;
-  if (isTextType(qu)) {
+  if (qu.type === 'song') {
+    const part = k => String((value && value[k]) || '').trim().slice(0, 80);
+    v = { a: part('a'), t: part('t') };
+    if (!v.a && !v.t) return;
+    q.marks[pid] = {
+      a: textMatches({ answer: qu.artist, alternatives: qu.artistAlt }, v.a),
+      t: textMatches({ answer: qu.title, alternatives: qu.titleAlt }, v.t),
+    };
+  } else if (isTextType(qu)) {
     v = String(v || '').trim().slice(0, 80);
     if (!v) return;
     q.marks[pid] = textMatches(qu, v); // Vorschlag – der Spielleiter kann ändern
@@ -333,9 +391,24 @@ function handleAnswer(pid, qid, value) {
     v = v.map(Number);
   } else { v = Number(v); if (!Number.isFinite(v)) return; }
   q.answers[pid] = { v, ms: Date.now() - q.start };
-  const waiting = q.eligible.filter(id => connected(id) && !q.answers[id]);
-  if (!waiting.length) { q.locked = true; q.pausedAt = null; }
+  lockIfComplete();
   update();
+}
+
+function lockIfComplete() {
+  const q = S.q;
+  if (!q.eligible.some(id => connected(id) && !q.answers[id])) { q.locked = true; q.pausedAt = null; }
+}
+
+// Jahreszahl: Wer gebuzzert hat, tippt das Jahr. Der Spielraum gilt vom Moment des Buzzerns.
+function handleYear(pid, value) {
+  const q = S.q, qu = q.question;
+  if (!yearEntry() || q.buzz !== pid) return;
+  const v = Math.round(Number(value));
+  if (!Number.isFinite(v) || v < 1000 || v > 2100) return;
+  const tol = curTol();
+  q.guesses.push({ pid, v, tol });
+  judgeBuzz(Math.abs(v - Number(qu.correct)) <= tol);
 }
 
 function handleBuzz(pid, qid) {
@@ -345,7 +418,8 @@ function handleBuzz(pid, qid) {
   q.buzz = pid;
   q.buzzAt = Date.now() - q.start;
   if (q.question.type === 'buzzer') q.locked = true;
-  else q.pausedAt = Date.now(); // Hinweis/Bild: Uhr und Aufdecken anhalten, bis gewertet ist
+  else q.pausedAt = Date.now(); // Hinweis/Bild/Jahr: Uhr anhalten, bis gewertet ist
+  if (q.question.type === 'year') q.yearBy = Date.now() + YEAR_ENTRY_MS;
   stopMedia();
   sfx('buzz');
   banner(`🔔 ${nameOf(pid)}`, P(pid).color);
@@ -355,6 +429,7 @@ function handleBuzz(pid, qid) {
 function judgeBuzz(right) {
   if (!buzzPending()) return;
   const q = S.q, pid = q.buzz;
+  q.yearBy = null;
   sfx(right ? 'right' : 'wrong');
   if (q.question.type === 'buzzer') {
     q.buzzResult = right ? 'right' : 'wrong';
@@ -369,12 +444,62 @@ function judgeBuzz(right) {
   q.lockedOut.push(pid);
   q.buzz = null;
   resumeClock();
-  banner(`✗ ${nameOf(pid)} ist raus`, 'var(--bad)');
+  const guess = q.guesses.find(x => x.pid === pid);
+  banner(guess ? `✗ ${guess.v} liegt zu weit weg` : `✗ ${nameOf(pid)} ist raus`, 'var(--bad)');
   if (!q.eligible.some(id => !q.lockedOut.includes(id))) q.locked = true;
   update();
 }
 
-function handleJoker(pid, kind, qid) {
+// ---------------------------------------------------------------- Joker
+// Alle Joker werden verdeckt gesetzt: kein Banner, kein Ton, kein Zeichen am TV. Erst die Auflösung zeigt sie.
+
+const rivals = pid => (S.q ? S.q.eligible.filter(id => id !== pid && !S.kicked[id]) : []);
+
+function jokerAllowed(kind, pid) {
+  const q = S.q;
+  if (!q || S.phase !== 'q' || q.src === 'tie' || !q.eligible.includes(pid) || q.answers[pid] || !openFor(pid)) return false;
+  const type = q.question.type, buzz = isBuzzType(q.question);
+  if (kind === 'fifty') return type === 'mc' && !q.fifty[pid];
+  if (kind === 'time') return !buzz && !q.extra[pid];
+  // Klauen, Sperren, Frage doppelt: nur in der Vorrunde und höchstens einer davon je Frage
+  if (q.src !== 'game' || q.steal[pid] || q.block[pid] || q.boost[pid]) return false;
+  if (kind === 'boost') return !q.buzz && !q.lockedOut.includes(pid);
+  return !buzz && rivals(pid).length > 0;
+}
+
+function refundJokers(used) {
+  Object.entries(used || {}).forEach(([pid, kinds]) => kinds.forEach(k => { if (S.jl[pid]) S.jl[pid][k] = (S.jl[pid][k] || 0) + 1; }));
+}
+
+// Offene Frage ohne Wertung verlassen: eingesetzte Joker zurückgeben
+function dropQuestion() {
+  if (S.phase !== 'q' || !S.q) return;
+  refundJokers(S.q.used);
+  S.q.used = {};
+}
+
+// Geklaute Antworten eintragen. Wer selbst klaut, hat keine eigene Antwort, die man klauen könnte.
+function resolveSteals(q) {
+  const own = {};
+  Object.entries(q.answers).forEach(([pid, a]) => { if (!q.steal[pid]) own[pid] = a; });
+  Object.entries(q.steal).forEach(([pid, from]) => {
+    if (own[from]) {
+      q.answers[pid] = { v: own[from].v, ms: null, steal: from };
+      const m = q.marks[from];
+      if (m !== undefined) q.marks[pid] = m && typeof m === 'object' ? { ...m } : m;
+    } else delete q.answers[pid];
+  });
+}
+
+function jokerLines(q) {
+  return [
+    ...Object.entries(q.steal || {}).map(([pid, to]) => ({ pid, icon: JOKERS.steal.icon, text: `${nameOf(pid)} klaut die Antwort von ${nameOf(to)}` })),
+    ...Object.entries(q.block || {}).map(([pid, to]) => ({ pid, icon: JOKERS.block.icon, text: `${nameOf(pid)} sperrt ${nameOf(to)}` })),
+    ...Object.keys(q.boost || {}).map(pid => ({ pid, icon: JOKERS.boost.icon, text: `${nameOf(pid)}: Frage doppelt` })),
+  ];
+}
+
+function handleJoker(pid, kind, qid, target) {
   const left = S.jl[pid];
   if (!left || !(left[kind] > 0) || !JOKERS[kind]) return;
   if (kind === 'double') {
@@ -382,32 +507,32 @@ function handleJoker(pid, kind, qid) {
     S.game.doubled = S.game.doubled || {};
     if (S.game.doubled[pid]) return;
     S.game.doubled[pid] = true;
-    banner(`⚡ ${nameOf(pid)} verdoppelt!`, P(pid).color);
   } else {
     const q = S.q;
-    if (S.phase !== 'q' || !q || q.question.id !== qid || q.src === 'tie') return;
-    if (!q.eligible.includes(pid) || q.answers[pid] || !openFor(pid)) return;
+    if (!q || q.question.id !== qid || !jokerAllowed(kind, pid)) return;
+    if (kind === 'steal' || kind === 'block') {
+      const list = rivals(pid);
+      const to = list.length === 1 ? list[0] : list.find(id => id === target);
+      if (!to) return;
+      q[kind][pid] = to;
+      if (kind === 'steal') { q.answers[pid] = { v: null, ms: null, steal: to }; lockIfComplete(); }
+    }
+    if (kind === 'boost') q.boost[pid] = true;
     if (kind === 'fifty') {
-      if (q.question.type !== 'mc' || q.fifty[pid]) return;
       const wrong = q.question.options.map((t, i) => ({ t, i })).filter(o => String(o.t).trim() && o.i !== q.question.correct).map(o => o.i);
       const k = Math.floor((wrong.length + 1) / 2);
       if (k < 1) return;
       q.fifty[pid] = shuffle(wrong).slice(0, k);
-      banner(`½ ${nameOf(pid)}: 50:50`, P(pid).color);
     }
-    if (kind === 'time') {
-      if (isBuzzType(q.question) || q.extra[pid]) return;
-      q.extra[pid] = EXTRA_MS;
-      banner(`⏱ ${nameOf(pid)}: +10 Sekunden`, P(pid).color);
-    }
+    if (kind === 'time') q.extra[pid] = EXTRA_MS;
+    (q.used[pid] = q.used[pid] || []).push(kind);
   }
   left[kind]--;
-  sfx('joker');
   update();
 }
 
 function pauseTimer() {
-  if (S.phase !== 'q' || !S.q || !S.q.start || S.q.locked || S.q.pausedAt) return;
+  if (S.phase !== 'q' || !S.q || !S.q.start || S.q.locked || S.q.pausedAt || !clockRuns(S.q)) return;
   S.q.pausedAt = Date.now();
   $$('#stage video, #stage audio').forEach(m => { try { m.pause(); } catch (e) { /* egal */ } });
   update();
@@ -420,7 +545,7 @@ function resumeTimer() {
 }
 
 function addTime(ms = 10000) {
-  if (S.phase !== 'q' || !S.q || !S.q.start || S.q.locked) return;
+  if (S.phase !== 'q' || !S.q || !S.q.tStart || S.q.locked) return;
   S.q.dur += ms;
   lastTick = null;
   banner('⏱ +10 Sekunden für alle');
@@ -440,6 +565,7 @@ function skipQuestion() {
   stopMedia();
   const src = S.q.src;
   if (S.phase === 'reveal') return afterReveal();
+  dropQuestion();
   if (src === 'game') return nextGameQuestion();
   if (src === 'final') return nextFinalQuestion();
   if (src === 'tie') { S.phase = 'tie'; S.q = null; update(); }
@@ -454,11 +580,16 @@ function onTick() {
       const n = hintsShown();
       if (n !== lastHints) { lastHints = n; if (q.start) update(); return; }
     }
+    if (q.question.type === 'year' && q.start && !q.locked) {
+      if (yearEntry() && q.yearBy && Date.now() > q.yearBy) return judgeBuzz(false);
+      const t = curTol();
+      if (t !== lastTol) { const first = lastTol < 0; lastTol = t; if (!first) return update(); }
+    }
     if (q.start && !q.locked && q.pausedAt) {
       const num = $('#tnum'); if (num) num.textContent = q.buzz ? '🔔' : '⏸';
       return;
     }
-    if (q.start && !q.locked) {
+    if (q.tStart && !q.locked) {
       const now = Date.now();
       const main = qEnd() - now;
       if (main <= 0) {
@@ -495,7 +626,7 @@ function pixLevel() {
   const q = S.q;
   if (!q || S.phase === 'reveal') return 1;
   if (!q.start) return 60;
-  const p = Math.min(1, Math.max(0, (nowQ() - q.start) / q.dur));
+  const p = Math.min(1, Math.max(0, (nowQ() - q.start) / ((Number(q.question.time) || 20) * 1000)));
   return Math.max(1, Math.round(60 * Math.pow(1 - p, 1.6)));
 }
 
@@ -555,6 +686,7 @@ function revertScore(qid) {
     S.final[k][pid] = Math.max(0, (S.final[k][pid] || 0) - d);
   }));
   revertStats(e);
+  refundJokers(e.jokers);
   delete S.ledger[qid];
 }
 
@@ -574,7 +706,7 @@ function resetGame(idx) {
   revokeResult(idx);
   const state = S.game && S.game.idx === idx ? S.game : S.stash[idx];
   Object.keys((state && state.doubled) || {}).forEach(pid => { if (S.jl[pid]) S.jl[pid].double = (S.jl[pid].double || 0) + 1; });
-  S.quiz.games[idx].questions.forEach(q => { if (S.ledger[q.id]) { revertStats(S.ledger[q.id]); delete S.ledger[q.id]; } });
+  S.quiz.games[idx].questions.forEach(q => { if (S.ledger[q.id]) { revertStats(S.ledger[q.id]); refundJokers(S.ledger[q.id].jokers); delete S.ledger[q.id]; } });
   delete S.stash[idx];
   if (S.game && S.game.idx === idx) S.game = null;
 }
@@ -591,8 +723,14 @@ function reveal() {
   q.locked = true;
   q.pausedAt = null;
   stopMedia();
+  resolveSteals(q);
+  const blocked = Object.values(q.block);
   let winners = [];
-  if (isBuzzType(qu)) {
+  if (qu.type === 'round') {
+    winners = q.eligible.filter(pid => q.marks[pid]);
+  } else if (qu.type === 'song') {
+    winners = Object.keys(q.answers).filter(pid => q.marks[pid] && (q.marks[pid].a || q.marks[pid].t));
+  } else if (isBuzzType(qu)) {
     if (q.buzz && q.buzzResult === 'right') winners = [q.buzz];
   } else if (isTextType(qu)) {
     winners = Object.keys(q.answers).filter(pid => q.marks[pid]);
@@ -601,11 +739,21 @@ function reveal() {
       .map(([pid, a]) => ({ pid, v: a.v, d: Math.abs(a.v - Number(qu.correct)), ms: a.ms }))
       .sort((a, b) => a.d - b.d || a.ms - b.ms);
     q.ranking = arr;
-    if (arr.length) winners = arr.filter(x => x.d === arr[0].d).map(x => x.pid);
+    const valid = arr.filter(x => !blocked.includes(x.pid));
+    if (valid.length) winners = valid.filter(x => x.d === valid[0].d).map(x => x.pid);
   } else {
     winners = Object.entries(q.answers).filter(([, a]) => isRight(qu, a.v)).map(([pid]) => pid);
   }
-  q.result = { winners, penalty: qu.type === 'buzzer' && q.buzzResult === 'wrong' ? [q.buzz] : [] };
+  winners = winners.filter(pid => !blocked.includes(pid));
+  // Punkte je Sieger: Song bis zu 2, exaktes Jahr mehr, „Frage doppelt“ verdoppelt
+  const pts = {};
+  winners.forEach(pid => {
+    let n = 1;
+    if (qu.type === 'song') n = (q.marks[pid].a ? 1 : 0) + (q.marks[pid].t ? 1 : 0);
+    if (qu.type === 'year') { const g = q.guesses.find(x => x.pid === pid); if (g && g.v === Number(qu.correct)) n = Number(qu.exactPoints) || 1; }
+    pts[pid] = n * (q.boost[pid] ? 2 : 1);
+  });
+  q.result = { winners, pts, blocked, penalty: qu.type === 'buzzer' && q.buzzResult === 'wrong' ? [q.buzz] : [] };
   const scored = q.src === 'game' || q.src === 'final';
   if (scored) revertScore(qu.id); // Wiederholung: alte Wertung dieser Frage zurücknehmen
   const before = {
@@ -617,7 +765,8 @@ function reveal() {
   const sd = {};
   const add = (pid, k) => { sd[pid] = sd[pid] || {}; sd[pid][k] = (sd[pid][k] || 0) + 1; stat(pid)[k]++; };
   Object.keys(q.answers).forEach(pid => add(pid, 'answered'));
-  winners.forEach(pid => {
+  if (qu.type !== 'round') winners.forEach(pid => {
+    if (!q.answers[pid]) add(pid, 'answered'); // Buzzer: zählt auch als beantwortet, sonst über 100 % richtig
     add(pid, 'correct');
     if (q.answers[pid] && q.answers[pid].ms != null) { sd[pid].ms = q.answers[pid].ms; stat(pid).ms.push(q.answers[pid].ms); }
     if (qu.type === 'estimate') add(pid, 'est');
@@ -625,7 +774,7 @@ function reveal() {
   });
   [...q.lockedOut, ...q.result.penalty].forEach(pid => add(pid, 'buzzWrong'));
   if (q.src === 'game') {
-    winners.forEach(pid => { S.game.correct[pid] = (S.game.correct[pid] || 0) + 1; });
+    winners.forEach(pid => { S.game.correct[pid] = (S.game.correct[pid] || 0) + pts[pid]; });
     q.result.penalty.forEach(pid => { S.game.correct[pid] = (S.game.correct[pid] || 0) - 1; });
   }
   if (q.src === 'final') applyFinal(q, winners);
@@ -635,6 +784,7 @@ function reveal() {
       scores: q.src === 'final' ? diff(before.scores, S.final.scores) : {},
       lives: q.src === 'final' ? diff(before.lives, S.final.lives) : {},
       stats: sd,
+      jokers: q.used,
     };
   }
   S.phase = 'reveal';
@@ -665,6 +815,7 @@ function revokeResult(idx) {
 
 function startGame(idx) {
   if (!S.quiz.games[idx]) return;
+  dropQuestion();
   resetGame(idx);
   stashGame();
   S.finished = false; S.champion = null;
@@ -692,6 +843,7 @@ function nextGameQuestion() {
 // Direkt zu einer bestimmten Frage springen (Spielleiter-Handy „Ablauf“)
 function gotoQuestion(g, qi) {
   stopMedia();
+  dropQuestion();
   if (g === 'final') {
     if (!S.quiz.final.enabled || !S.quiz.final.questions[qi] || qi >= finalLimit()) return;
     if (!S.final) initFinalState();
@@ -827,14 +979,14 @@ function applyFinal(q, winners) {
     const wrong = q.result.penalty;
     if (elim) wrong.forEach(pid => { F.lives[pid] = Math.max(0, (F.lives[pid] || 0) - 1); });
     else {
-      winners.forEach(pid => { F.scores[pid] = (F.scores[pid] || 0) + 1; });
+      winners.forEach(pid => { F.scores[pid] = (F.scores[pid] || 0) + q.result.pts[pid]; });
       wrong.forEach(pid => { F.scores[pid] = Math.max(0, (F.scores[pid] || 0) - 1); });
     }
     q.result.lost = wrong;
     return;
   }
   if (!elim) {
-    winners.forEach(pid => { F.scores[pid] = (F.scores[pid] || 0) + 1; });
+    winners.forEach(pid => { F.scores[pid] = (F.scores[pid] || 0) + q.result.pts[pid]; });
     q.result.lost = [];
     return;
   }
@@ -1016,6 +1168,7 @@ function viewFor(pid) {
         const open = openFor(pid);
         const removed = q.fifty[pid] || [];
         const buzzT = isBuzzType(qu);
+        const entry = yearEntry() && q.buzz === pid;
         v.q = {
           id: qu.id, run: q.run, type: qu.type, text: qu.text, unit: qu.unit || '',
           input: isTextType(qu) ? 'text' : buzzT ? 'buzz' : qu.type,
@@ -1024,19 +1177,19 @@ function viewFor(pid) {
           hilo: qu.type === 'hilo' ? { ref: qu.refLabel, refValue: formatNumber(qu.refValue), item: qu.itemLabel, unit: qu.unit || '' } : null,
           hints: qu.type === 'hint' ? filledHints(qu).slice(0, hintsShown()) : null,
           hintTotal: qu.type === 'hint' ? filledHints(qu).length : 0,
-          waiting: !q.start,
-          paused: !!q.pausedAt,
-          remaining: q.start ? Math.max(0, endFor(pid) - nowQ()) : 0,
-          dur: q.dur + (q.extra[pid] || 0),
+          waiting: !q.start, timed: entry || !!q.tStart,
+          paused: !!q.pausedAt && !entry,
+          remaining: entry ? Math.max(0, q.yearBy - Date.now()) : q.tStart ? Math.max(0, endFor(pid) - nowQ()) : 0,
+          dur: entry ? YEAR_ENTRY_MS : q.dur + (q.extra[pid] || 0),
+          entry, tol: qu.type === 'year' ? curTol() : null,
+          boost: !!q.boost[pid], blocking: q.block[pid] ? nameOf(q.block[pid]) : null, stole: q.steal[pid] ? nameOf(q.steal[pid]) : null,
+          rivals: rivals(pid).map(id => ({ id, name: nameOf(id) })),
           answered: !!q.answers[pid],
           locked: !!q.start && !open,
           out: q.lockedOut.includes(pid),
           buzz: buzzT && q.buzz ? { me: q.buzz === pid, name: nameOf(q.buzz) } : null,
           usedFifty: !!q.fifty[pid], usedTime: !!q.extra[pid],
-          jokers: q.src !== 'tie' && open && !q.answers[pid] ? {
-            fifty: qu.type === 'mc' && !q.fifty[pid] ? left.fifty || 0 : 0,
-            time: !buzzT && !q.extra[pid] ? left.time || 0 : 0,
-          } : null,
+          jokers: Object.fromEntries(['steal', 'block', 'boost', 'fifty', 'time'].map(k => [k, left[k] > 0 && jokerAllowed(k, pid) ? left[k] : 0])),
         };
       } else if (q.src === 'tie') {
         Object.assign(v, { icon: '⏳', title: 'Stechen läuft', sub: `zwischen ${listNames(q.eligible)}` });
@@ -1055,6 +1208,11 @@ function viewFor(pid) {
         eligible: q.eligible.includes(pid),
         answered: isBuzzType(qu) ? (q.buzz === pid || q.lockedOut.includes(pid)) : !!a,
         good: q.result.winners.includes(pid),
+        pts: (q.result.pts || {})[pid] || 0,
+        blockedBy: listNames(Object.keys(q.block).filter(id => q.block[id] === pid)) || null,
+        stolenBy: listNames(Object.keys(q.steal).filter(id => q.steal[id] === pid)) || null,
+        stole: q.steal[pid] ? nameOf(q.steal[pid]) : null,
+        boost: !!q.boost[pid],
         solution: correctText(qu),
         mine: a ? answerText(qu, a.v) : null,
         lostLife: (q.result.lost || []).includes(pid) && S.quiz.final.winMode === 'elimination' && q.src === 'final',
@@ -1080,6 +1238,7 @@ function answerText(qu, v) {
   if (qu.type === 'tf') return v ? 'Wahr' : 'Falsch';
   if (qu.type === 'hilo') return v ? '▲ Mehr' : '▼ Weniger';
   if (qu.type === 'order') return v.map(i => qu.items[i]).join(' → ');
+  if (qu.type === 'song') return `${v.a || '?'} – ${v.t || '?'}`;
   if (isTextType(qu)) return String(v);
   return formatNumber(v) + (qu.unit ? ' ' + qu.unit : '');
 }
@@ -1126,8 +1285,9 @@ function render() {
       const d = $('#q-dyn'); if (d) d.innerHTML = qDynamic();
       const n = $('#answered-count'); if (n) n.textContent = countLabel();
       const h = $('#hints'); if (h) h.innerHTML = hintsHtml();
+      const y = $('#ybox'); if (y) y.innerHTML = yearHtml();
     }
-    if (S.phase === 'intro') { const j = $('#joker-row'); if (j) j.innerHTML = doubledRow(); }
+
     if (S.phase === 'lobby') {
       const c = $('#lobby-chips'); if (c) c.innerHTML = lobbyChips();
       const n = $('#lobby-count'); if (n) n.textContent = `(${pids().length})`;
@@ -1308,35 +1468,31 @@ function renderBoard() {
     <div class="board"><div class="tiles" style="--cols:${cols}">${tiles}${finalTile}</div>${scoresPanel()}</div>`;
 }
 
-function doubledRow() {
-  const d = Object.keys((S.game && S.game.doubled) || {});
-  if (!d.length) return S.jokerCfg.double > 0 ? '<span class="muted">⚡ Verdoppeln-Joker kann jetzt am Handy gesetzt werden.</span>' : '';
-  return d.map(pid => chip(pid, 'doubled', ' ⚡ ×2')).join('');
-}
-
 function renderIntro() {
   const g = curGame();
+  const unit = g.questions.length && g.questions.every(q => q.type === 'round') ? 'Runden' : 'Fragen';
   return `${top(`<b>${esc(S.quiz.title)}</b>`, `Spiel ${S.game.idx + 1} / ${S.quiz.games.length}`)}
   <div class="center col">
     ${hero(`
       <div class="h-kicker">Spiel ${S.game.idx + 1}</div>
       <div class="h-title" data-fit="18">${esc(g.title)}</div>
       ${g.description ? `<div class="h-desc" data-fit="11">${esc(g.description)}</div>` : ''}
-      <div class="h-pill">Sieg: ${pointsLabel(g.points)}${g.type === 'quiz' ? ` · ${g.questions.length} Fragen` : ''}</div>`)}
-    <div class="chips under-hero" id="joker-row">${doubledRow()}</div>
+      <div class="h-pill">Sieg: ${pointsLabel(g.points)}${g.type === 'quiz' ? ` · ${g.questions.length} ${unit}` : ''}</div>`)}
+    <div class="chips under-hero">${S.jokerCfg.double > 0 ? '<span class="muted">⚡ Letzte Chance, dieses Spiel am Handy heimlich zu verdoppeln.</span>' : ''}</div>
   </div>`;
 }
 
 function qLabel() {
   const q = S.q;
-  const t = `<span class="qtype">${TYPE_ICONS[q.question.type] || ''} ${QUESTION_TYPES[q.question.type] || ''}</span>`;
-  if (q.src === 'game') return `<b>${esc(curGame().title)}</b> · Frage ${S.game.qi + 1} / ${curGame().questions.length} ${t}`;
+  const t = `<span class="qtype">${QUESTION_TYPES[q.question.type] || ''}</span>`;
+  if (q.src === 'game') return `<b>${esc(curGame().title)}</b> · ${q.question.type === 'round' ? 'Runde' : 'Frage'} ${S.game.qi + 1} / ${curGame().questions.length} ${t}`;
   if (q.src === 'tie') return `<b>Stechfrage</b> · ${esc(listNames(q.eligible))} ${t}`;
   return `<b>${esc(S.quiz.final.title || 'Finale')}</b> · Frage ${S.final.qi + 1} ${t}`;
 }
 
 function countLabel() {
   const q = S.q;
+  if (q.question.type === 'round') return '';
   if (isBuzzType(q.question)) return q.lockedOut.length ? `${q.lockedOut.length} raus` : 'Buzzer';
   return `${Object.keys(q.answers).length} / ${q.eligible.length} geantwortet`;
 }
@@ -1361,13 +1517,13 @@ function mediaBlock(qu) {
 function optionTiles(reveal) {
   const q = S.q, qu = q.question;
   let opts;
-  if (qu.type === 'tf') opts = [{ i: true, t: 'Wahr', c: OPTION_COLORS[3], l: '✓' }, { i: false, t: 'Falsch', c: OPTION_COLORS[0], l: '✗' }];
-  else if (qu.type === 'hilo') opts = [{ i: true, t: 'Mehr', c: OPTION_COLORS[3], l: '▲' }, { i: false, t: 'Weniger', c: OPTION_COLORS[0], l: '▼' }];
-  else opts = qu.options.map((t, i) => ({ i, t, c: OPTION_COLORS[i], l: OPTION_LETTERS[i] })).filter(o => String(o.t).trim());
+  if (qu.type === 'tf') opts = [{ i: true, t: 'Wahr', l: '✓' }, { i: false, t: 'Falsch', l: '✗' }];
+  else if (qu.type === 'hilo') opts = [{ i: true, t: 'Mehr', l: '▲' }, { i: false, t: 'Weniger', l: '▼' }];
+  else opts = qu.options.map((t, i) => ({ i, t, l: OPTION_LETTERS[i] })).filter(o => String(o.t).trim());
   const correct = qu.type === 'hilo' ? hiloHigher(qu) : qu.correct;
   const wrongOrder = shuffle(opts.filter(o => o.i !== correct).map(o => o.i));
   return `<div class="answers-grid ${opts.length <= 2 ? 'two' : ''}">${opts.map((o, k) => {
-    let cls = '', style = `background:${o.c};--fd:${reveal ? 0 : k * 0.08}s`;
+    let cls = '', style = `--fd:${reveal ? 0 : k * 0.08}s`;
     let who = '';
     if (reveal) {
       who = Object.entries(q.answers).filter(([, a]) => a.v === o.i).map(([pid]) => `<span class="who-c" style="--c:${P(pid).color}">${esc(nameOf(pid))}</span>`).join('');
@@ -1387,15 +1543,42 @@ function hintsHtml() {
     : `<div class="hint off"><b>${i + 1}</b><span>…</span></div>`).join('') + (q._lastRenderedHints = n, '');
 }
 
+// Jahreszahl: aktueller Spielraum, Stufenleiter und Fehlversuche
+function yearHtml() {
+  const q = S.q, qu = q.question, tol = curTol(), max = Number(qu.maxTol) || 0;
+  const steps = Array.from({ length: max + 1 }, (_, i) => `<i class="${i < tol ? 'past' : i === tol ? 'on' : ''}">${i}</i>`).join('');
+  const exact = Number(qu.exactPoints) > 1 ? ` · exakt = ${pointsLabel(qu.exactPoints)}` : '';
+  return `<div class="y-tol">${tol ? `± ${tol} <small>${tol === 1 ? 'Jahr' : 'Jahre'}</small>` : 'Nur das exakte Jahr'}</div>
+    <div class="y-steps">${steps}</div>
+    <div class="muted y-range">Gesucht: ein Jahr von ${qu.from} bis ${qu.to}${exact}</div>
+    ${q.guesses.length ? `<div class="chips">${q.guesses.map(g => chip(g.pid, 'penalty', ` <b>${g.v}</b> ✗`)).join('')}</div>` : ''}`;
+}
+
+// Auflösung der Jahreszahl auf dem Zeitstrahl, mit dem Spielraum des letzten Tipps
+function yearLine(q, qu) {
+  const from = Number(qu.from) || 1960, to = Number(qu.to) || 2026, sol = Number(qu.correct);
+  const pos = v => Math.min(98, Math.max(2, ((v - from) / (to - from || 1)) * 100));
+  const last = q.guesses[q.guesses.length - 1];
+  const tol = last ? last.tol : 0;
+  const marks = q.guesses.map((g, k) => `<div class="nl-mark ${q.result.winners.includes(g.pid) ? 'win' : ''}" style="--x:${pos(g.v)}%;--d:${SUSPENSE_S + k * 0.35}s;--c:${P(g.pid).color};--row:${k % 3}">
+      ${avatar(P(g.pid), 'sm')}<span class="nl-v">${g.v}</span></div>`).join('');
+  const decades = [];
+  for (let y = Math.ceil(from / 10) * 10; y <= to; y += 10) decades.push(`<span class="nl-dec" style="--x:${pos(y)}%">${y}</span>`);
+  return `<div class="numline years"><div class="nl-axis"></div>${decades.join('')}
+    ${tol ? `<div class="nl-band late" style="left:${pos(sol - tol)}%;width:${pos(sol + tol) - pos(sol - tol)}%;--d:${SUSPENSE_S + 0.6}s"></div>` : ''}
+    ${marks}<div class="nl-sol" style="--x:${pos(sol)}%;--d:${SUSPENSE_S + 0.5}s"><span>${sol}</span></div></div>`;
+}
+
 function typeBlock(qu) {
+  if (qu.type === 'year') return `<div class="ybox" id="ybox">${yearHtml()}</div>`;
+  if (qu.type === 'song') return '<div class="type-note">Interpret und Titel: je 1 Punkt</div>';
   if (qu.type === 'mc' || qu.type === 'tf') return optionTiles(false);
-  if (qu.type === 'estimate') return `<div class="type-note">🎯 Schätzt! ${qu.unit ? `<span class="muted">(in ${esc(qu.unit)})</span>` : ''}</div>`;
+  if (qu.type === 'estimate') return qu.unit ? `<div class="type-note">Angabe in ${esc(qu.unit)}</div>` : '';
   if (qu.type === 'order') {
     return `<div class="order-list">${S.q.shuffle.map((i, k) => `<div class="order-item" style="animation-delay:${k * 0.08}s">${esc(qu.items[i])}</div>`).join('')}</div>`;
   }
   if (qu.type === 'hint') return `<div class="hints" id="hints">${hintsHtml()}</div>`;
   if (qu.type === 'reveal') return `<div class="qmedia pix"><canvas id="pix"></canvas></div>`;
-  if (qu.type === 'text') return `<div class="type-note">✍ Tippt eure Antwort ins Handy!</div>`;
   if (qu.type === 'hilo') {
     return `<div class="hilo">
       <div class="hilo-card"><div class="hl-lbl" data-fit="12">${esc(qu.refLabel)}</div><div class="hl-val">${formatNumber(qu.refValue)} <small>${esc(qu.unit || '')}</small></div></div>
@@ -1408,21 +1591,24 @@ function typeBlock(qu) {
 
 function qDynamic() {
   const q = S.q, qu = q.question;
+  if (qu.type === 'round') {
+    const clock = Number(qu.time) && q.start ? `<div class="timer-row"><div class="timer"><i id="tbar" ${q.locked ? 'style="transform:scaleX(0)"' : ''}></i></div><div class="timer-num" id="tnum">${q.locked ? '0' : ''}</div></div>` : '';
+    return `${clock}<div class="pick-grid small">${q.eligible.map(pid => `<button class="pick ${q.marks[pid] ? 'sel' : ''}" data-rpick="${pid}" style="--c:${P(pid).color}">${avatar(P(pid), 'sm')} ${esc(nameOf(pid))} <b>${S.game ? S.game.correct[pid] || 0 : ''}</b></button>`).join('')}</div>`;
+  }
   if (!q.start) {
     return `<div class="wait-msg">${qu.media && qu.media.kind === 'youtube' ? '▶ Schaut genau hin …' : '👀 Gut aufpassen …'} Die Antworten werden gleich freigegeben.</div>`;
   }
-  const timer = `<div class="timer-row"><div class="timer"><i id="tbar" ${q.locked ? 'style="transform:scaleX(0)"' : ''}></i></div><div class="timer-num" id="tnum">${q.locked ? '0' : ''}</div></div>`;
+  const timer = !q.tStart ? '' : `<div class="timer-row"><div class="timer"><i id="tbar" ${q.locked ? 'style="transform:scaleX(0)"' : ''}></i></div><div class="timer-num" id="tnum">${q.locked ? '0' : ''}</div></div>`;
   if (isBuzzType(qu)) {
     const out = q.lockedOut.length ? `<div class="chips answered-row">${q.lockedOut.map(pid => chip(pid, 'out', ' ✗')).join('')}</div>` : '';
     if (q.buzz) {
       const p = P(q.buzz);
       return `<div class="buzz-box" style="--c:${p.color}">${avatar(p, 'lg')}<div><div class="bb-name">🔔 ${esc(p.name)}</div>
-        <div class="mid muted">hat gebuzzert – Antwort bitte laut!</div></div></div>${out}`;
+        <div class="mid muted">${qu.type === 'year' ? 'hat gebuzzert und tippt jetzt das Jahr ein' : 'hat gebuzzert – Antwort bitte laut!'}</div></div></div>${out}`;
     }
-    return `${timer}<div class="buzz-ready ${q.locked ? 'off' : ''}">${q.locked ? 'Zeit abgelaufen' : '🔔 Buzzer frei!'}</div>${out}`;
+    return `${timer}<div class="buzz-ready ${q.locked ? 'off' : ''}">${q.locked ? (q.lockedOut.length && !q.eligible.some(id => !q.lockedOut.includes(id)) ? 'Alle raus' : q.tStart ? 'Zeit abgelaufen' : 'Buzzer geschlossen') : '🔔 Buzzer frei!'}</div>${out}`;
   }
-  const chips = q.eligible.map(pid => chip(pid, `${q.answers[pid] ? 'answered' : ''} ${connected(pid) ? '' : 'off'}`,
-    `${q.fifty[pid] ? ' ½' : ''}${q.extra[pid] ? ' ⏱' : ''}`)).join('');
+  const chips = q.eligible.map(pid => chip(pid, `${q.answers[pid] ? 'answered' : ''} ${connected(pid) ? '' : 'off'}`)).join('');
   return `${timer}<div class="chips answered-row" id="answered-chips">${chips}</div>
     ${q.locked ? '<div class="lock-msg">Antworten geschlossen – gleich kommt die Auflösung</div>' : ''}`;
 }
@@ -1438,10 +1624,7 @@ function renderQuestion() {
   </div>`;
 }
 
-// Auflösung mit Spannungsaufbau (3-2-1, dann schrittweise aufdecken)
-function suspense() {
-  return `<div class="suspense" aria-hidden="true"><span>3</span><span>2</span><span>1</span></div>`;
-}
+// Auflösung: kurze Pause, dann schrittweise aufdecken
 
 function estimateLine(q, qu) {
   const arr = q.ranking || [];
@@ -1465,7 +1648,23 @@ function renderReveal() {
   const q = S.q, qu = q.question;
   const solDelay = `style="--d:${SUSPENSE_S}s"`;
   let body;
-  if (qu.type === 'estimate') {
+  if (qu.type === 'round') {
+    const w = q.result.winners;
+    return `${top(qLabel(), 'Ergebnis')}<div class="qwrap reveal-wrap qtype-round"><div class="qtext" data-fit="18">${esc(qu.text)}</div>
+      <div class="verdict-line ${w.length ? 'good' : 'muted'}">${w.length ? `🏁 Runde geht an ${esc(listNames(w))}` : 'Unentschieden – kein Punkt'}</div>${revealFooter()}</div>`;
+  }
+  if (qu.type === 'year') {
+    const w = q.result.winners[0];
+    body = `${yearLine(q, qu)}<div class="verdict-line ${w ? 'good' : 'muted'} late" style="--d:${SUSPENSE_S + 1}s">${w
+      ? `✓ ${esc(nameOf(w))}: ${q.guesses.some(g => g.pid === w && g.v === Number(qu.correct)) ? 'exakt getroffen!' : 'nah genug dran'}` : 'Niemand hat es getroffen'}</div>`;
+  } else if (qu.type === 'song') {
+    const cell = (ok, t) => `<span class="ta-text ${ok ? 'ok' : 'no'}">${ok ? '✓' : '✗'} ${esc(t || '–')}</span>`;
+    const rows = Object.entries(q.answers).map(([pid, a], k) => `<div class="ta-row song ${q.result.winners.includes(pid) ? 'ok' : 'no'} late" style="--d:${SUSPENSE_S + 0.5 + k * 0.25}s">
+      ${avatar(P(pid), 'sm')}<span class="ta-name">${esc(nameOf(pid))}</span>${cell(q.marks[pid].a, a.v.a)}${cell(q.marks[pid].t, a.v.t)}</div>`).join('');
+    const known = String(qu.artist || '').trim() || String(qu.title || '').trim();
+    body = `${known ? `<div class="solution-wrap late" ${solDelay}><span class="sol-label">Lösung</span><span class="solution">${esc(correctText(qu))}</span></div>` : ''}
+      <div class="ta-list">${rows || '<div class="muted">Keine Antworten</div>'}</div>`;
+  } else if (qu.type === 'estimate') {
     body = estimateLine(q, qu)
       + (!(q.ranking || []).length ? '<div class="type-note muted">Keine Antworten</div>' : '');
   } else if (qu.type === 'order') {
@@ -1500,8 +1699,9 @@ function renderReveal() {
     <div class="qtext" data-fit="18">${esc(qu.text)}</div>
     ${qu.image && !qu.media && (qu.type === 'mc' || qu.type === 'tf') ? `<div class="qimg"><img src="${qu.image}" alt=""></div>` : ''}
     ${body}
+    ${jokerLines(q).length ? `<div class="joker-lines late" style="--d:${SUSPENSE_S + 1}s">${jokerLines(q).map(j => `<span class="j-line" style="--c:${P(j.pid).color}">${j.icon} ${esc(j.text)}</span>`).join('')}</div>` : ''}
     <div class="late" style="--d:${SUSPENSE_S + 1.2}s">${revealFooter()}</div>
-  </div>${suspense()}`;
+  </div>`;
 }
 
 function revealFooter() {
@@ -1510,9 +1710,10 @@ function revealFooter() {
     const g = curGame();
     return `<div class="chips answered-row">${pids().map(pid => {
       const cls = q.result.winners.includes(pid) ? 'answered' : (q.result.penalty || []).includes(pid) ? 'penalty' : '';
-      return `<span class="chip ${cls}">${avatar(P(pid), 'sm')}<span class="cn">${esc(nameOf(pid))}</span> <b>${S.game.correct[pid] || 0}</b></span>`;
+      const got = (q.result.pts || {})[pid] || 0;
+      return `<span class="chip ${cls}">${avatar(P(pid), 'sm')}<span class="cn">${esc(nameOf(pid))}</span> <b>${S.game.correct[pid] || 0}</b>${got > 1 ? ` <em class="plus">+${got}</em>` : ''}</span>`;
     }).join('')}</div>
-      <div class="muted footnote">Richtige Antworten in „${esc(g.title)}“</div>`;
+      <div class="muted footnote">${q.question.type === 'round' ? 'Gewonnene Runden' : 'Punkte'} in „${esc(g.title)}“</div>`;
   }
   if (q.src === 'final') return finalBar(q.result);
   return '';
@@ -1537,7 +1738,6 @@ function renderManual() {
   const g = curGame();
   const t = Number(g.timer) || 0;
   const timerHtml = t ? `<div class="big-timer" id="mtimer">${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}</div>` : '';
-  const dbl = Object.keys(S.game.doubled || {});
   return `${top(`<b>${esc(g.title)}</b> · Spiel ${S.game.idx + 1}`, `Sieg: ${pointsLabel(g.points)}`)}
   <div class="center col">
     <div class="section-kicker">Spiel ${S.game.idx + 1}</div>
@@ -1545,7 +1745,7 @@ function renderManual() {
     ${g.description ? `<div class="mid muted manual-desc">${esc(g.description)}</div>` : ''}
     ${timerHtml}
     <div class="muted">Sieger antippen:</div>
-    <div class="pick-grid">${pids().map(pid => `<button class="pick ${manualSel.has(pid) ? 'sel' : ''}" data-pick="${pid}" style="--c:${P(pid).color}">${avatar(P(pid), 'sm')} ${esc(nameOf(pid))}${dbl.includes(pid) ? ' ⚡' : ''}</button>`).join('')}</div>
+    <div class="pick-grid">${pids().map(pid => `<button class="pick ${manualSel.has(pid) ? 'sel' : ''}" data-pick="${pid}" style="--c:${P(pid).color}">${avatar(P(pid), 'sm')} ${esc(nameOf(pid))}</button>`).join('')}</div>
   </div>`;
 }
 
@@ -1558,7 +1758,7 @@ function renderTie() {
     <div class="section-kicker">Gleichstand</div>
     <div class="huge">⚔️</div>
     <div class="tie-row">${S.tie.pids.map(pid => `<div class="tie-p">${avatar(P(pid), 'lg')}<span>${esc(nameOf(pid))}</span></div>`).join('<span class="tie-vs">vs.</span>')}</div>
-    <div class="mid muted">${hasQ ? 'Eine Schätzfrage entscheidet: Wer am nächsten dran ist, gewinnt.' : 'Keine Stechfrage mehr übrig – bitte Sieger direkt wählen.'}</div>
+    <div class="mid muted">${hasQ ? 'Eine Schätzfrage entscheidet: Wer am nächsten dran ist, gewinnt.' : 'Eine Schätzfrage vom Spielleiter entscheidet.'}</div>
     ${ctx === 'final' ? `<div class="wide">${finalBar(null)}</div>` : ''}
     <div class="pick-grid small">${S.tie.pids.map(pid => `<button class="pick" data-tiewin="${pid}" style="--c:${P(pid).color}">🏆 ${esc(nameOf(pid))}</button>`).join('')}</div>
   </div>`;
@@ -1665,6 +1865,7 @@ function bindStage() {
   $$('[data-final]').forEach(t => t.onclick = () => { if (S.finished) { S.phase = 'end'; update(); } else command('finish'); });
   $$('[data-adj]').forEach(b => b.onclick = () => gmCommand('adjTotal', { pid: b.dataset.adj, d: Number(b.dataset.d) }));
   $$('[data-pick]').forEach(b => b.onclick = () => gmCommand('manualToggle', b.dataset.pick));
+  $$('[data-rpick]').forEach(b => b.onclick = () => gmCommand('roundPick', b.dataset.rpick));
   $$('[data-tiewin]').forEach(b => b.onclick = () => {
     if (confirm(`${nameOf(b.dataset.tiewin)} als Sieger festlegen?`)) gmCommand('tieWin', b.dataset.tiewin);
   });
@@ -1715,8 +1916,15 @@ function gmCommand(c, arg) {
       manualSel.has(pid) ? manualSel.delete(pid) : manualSel.add(pid);
       return update();
     case 'markText':
-      if (S.phase !== 'q' || !S.q || !S.q.answers[pid]) return;
-      S.q.marks[pid] = !S.q.marks[pid];
+      if (S.phase !== 'q' || !S.q || !S.q.answers[pid] || S.q.steal[pid]) return;
+      if (S.q.question.type === 'song') {
+        const f = arg && arg.f === 't' ? 't' : 'a';
+        S.q.marks[pid] = { ...S.q.marks[pid], [f]: !S.q.marks[pid][f] };
+      } else S.q.marks[pid] = !S.q.marks[pid];
+      return update();
+    case 'roundPick': // höchstens ein Rundensieger, nochmal tippen hebt auf
+      if (S.phase !== 'q' || !S.q || S.q.question.type !== 'round' || !S.q.eligible.includes(pid)) return;
+      S.q.marks = S.q.marks[pid] ? {} : { [pid]: true };
       return update();
     case 'tieWin':
       if (S.phase !== 'tie' || !S.tie || !S.tie.pids.includes(pid)) return;
@@ -1749,6 +1957,10 @@ function nextQuestionPreview() {
 
 function gmAnswers(q) {
   const qu = q.question;
+  const given = Object.entries(q.answers).filter(([, a]) => a.v !== null); // Klau-Joker haben bis zur Auflösung keine Antwort
+  if (qu.type === 'round') return { kind: 'round', items: q.eligible.map(pid => ({ pid, name: nameOf(pid), color: P(pid).color, sel: !!q.marks[pid], score: S.game ? S.game.correct[pid] || 0 : 0 })) };
+  if (qu.type === 'year') return { kind: 'year', tol: curTol(), items: q.guesses.map(g => ({ name: nameOf(g.pid), text: `${g.v} (Spielraum ±${g.tol})`, ok: Math.abs(g.v - Number(qu.correct)) <= g.tol })) };
+  if (qu.type === 'song') return { kind: 'song', items: given.map(([pid, a]) => ({ pid, name: nameOf(pid), a: a.v.a, t: a.v.t, ma: !!q.marks[pid].a, mt: !!q.marks[pid].t })) };
   if (qu.type === 'mc' || qu.type === 'tf' || qu.type === 'hilo') {
     let opts;
     if (qu.type === 'tf') opts = [{ i: true, t: 'Wahr', l: '✓' }, { i: false, t: 'Falsch', l: '✗' }];
@@ -1759,20 +1971,20 @@ function gmAnswers(q) {
       kind: 'options',
       options: opts.map(o => ({
         letter: o.l, text: o.t, correct: o.i === correct,
-        names: Object.entries(q.answers).filter(([, a]) => a.v === o.i).map(([pid]) => nameOf(pid)),
+        names: given.filter(([, a]) => a.v === o.i).map(([pid]) => nameOf(pid)),
       })),
     };
   }
   if (qu.type === 'estimate') {
-    const list = Object.entries(q.answers).map(([pid, a]) => ({ name: nameOf(pid), value: formatNumber(a.v), d: Math.abs(a.v - Number(qu.correct)) }))
+    const list = given.map(([pid, a]) => ({ name: nameOf(pid), value: formatNumber(a.v), d: Math.abs(a.v - Number(qu.correct)) }))
       .sort((a, b) => a.d - b.d);
     return { kind: 'list', items: list.map(x => ({ name: x.name, text: `${x.value} ${qu.unit || ''}`, extra: `±${formatNumber(x.d)}` })) };
   }
   if (qu.type === 'order') {
-    return { kind: 'list', items: Object.entries(q.answers).map(([pid, a]) => ({ name: nameOf(pid), text: answerText(qu, a.v), ok: isRight(qu, a.v) })) };
+    return { kind: 'list', items: given.map(([pid, a]) => ({ name: nameOf(pid), text: answerText(qu, a.v), ok: isRight(qu, a.v) })) };
   }
   if (isTextType(qu)) {
-    return { kind: 'text', items: Object.entries(q.answers).map(([pid, a]) => ({ pid, name: nameOf(pid), text: String(a.v), ok: !!q.marks[pid] })) };
+    return { kind: 'text', items: given.map(([pid, a]) => ({ pid, name: nameOf(pid), text: String(a.v), ok: !!q.marks[pid] })) };
   }
   return { kind: 'buzz', out: q.lockedOut.map(nameOf) };
 }
@@ -1806,16 +2018,16 @@ function gmView() {
     phase: S.phase, phaseLabel: PHASE_LABELS[S.phase] || S.phase, code: S.code, quiz: S.quiz.title, mode: S.mode,
     controls: { primary: ctrl.primary, buttons: ctrl.buttons.filter(b => b.live) },
     tools: {
-      pause: !!(inQ && q.start && !q.locked && !q.pausedAt),
+      pause: !!(inQ && q.start && !q.locked && !q.pausedAt && clockRuns(q)),
       resume: !!(inQ && q.pausedAt && !q.buzz),
-      addTime: !!(inQ && q.start && !q.locked),
+      addTime: !!(inQ && q.tStart && !q.locked),
       lock: !!(inQ && q.start && !q.locked),
       skip: !!(S.q && (S.phase === 'q' || S.phase === 'reveal')),
       skipShow: S.phase === 'lobby' || S.phase === 'show' || S.phase === 'rehearsal',
       undo: undoStack.length ? undoStack[undoStack.length - 1].label : null,
       muted: isMuted(),
     },
-    attention: buzzPending(),
+    attention: buzzPending() && !yearEntry(),
     context: ['lobby', 'show', 'rehearsal', 'board', 'stats', 'end'].includes(S.phase) ? S.quiz.title
       : g ? `Spiel ${S.game.idx + 1}: ${g.title}` : (S.final ? (S.quiz.final.title || 'Finale') : S.quiz.title),
     jokerKinds: Object.keys(JOKERS).filter(k => S.jokerCfg[k] > 0),
@@ -1843,12 +2055,13 @@ function gmView() {
     v.q = {
       id: qu.id, src: q.src, type: qu.type, typeLabel: QUESTION_TYPES[qu.type], icon: TYPE_ICONS[qu.type],
       text: qu.text, solution: correctText(qu), notes: qu.notes || '',
-      hasMedia: !!qu.media, waiting: !q.start, locked: q.locked, paused: !!q.pausedAt,
-      remaining: q.start && !q.locked ? Math.max(0, qEnd() - nowQ()) : 0,
+      hasMedia: !!qu.media, waiting: !q.start, timed: !!q.tStart, steps: qu.type === 'year' ? !!q.sStart : null, locked: q.locked, paused: !!q.pausedAt,
+      remaining: q.tStart && !q.locked ? Math.max(0, qEnd() - nowQ()) : 0,
       answered: Object.keys(q.answers).length, eligible: q.eligible.length,
       missing: q.eligible.filter(pid => !q.answers[pid]).map(nameOf),
       buzz: q.buzz ? { name: nameOf(q.buzz), result: q.buzzResult } : null,
       buzzType: isBuzzType(qu), textType: isTextType(qu),
+      jokers: jokerLines(q).map(j => `${j.icon} ${j.text}`),
       hints: qu.type === 'hint' ? { shown: hintsShown(), list: filledHints(qu) } : null,
       answers: gmAnswers(q),
       revealed: S.phase === 'reveal',
@@ -1900,6 +2113,13 @@ function controlsModel() {
       primary = { label: g.type === 'manual' ? 'Spiel beginnen' : 'Erste Frage', c: 'beginGame' };
       break;
     case 'q':
+      if (q.question.type === 'round') {
+        if (Number(q.question.time) && !q.start) buttons.push({ c: 'release', label: `⏱ Timer starten (${q.question.time} s)`, live: true });
+        buttons.push({ c: 'skip', label: '⏭ Überspringen', cls: 'ghost' });
+        primary = { label: Object.values(q.marks).some(Boolean) ? 'Runde werten' : 'Unentschieden werten', c: 'reveal' };
+        break;
+      }
+      if (yearEntry()) { buttons.push({ c: 'buzzWrong', label: '✗ Keine Antwort', cls: 'judge bad', key: 'X', live: true }); break; }
       if (!q.start) { primary = { label: 'Antworten freigeben', c: 'release' }; break; }
       if (buzzPending()) {
         buttons.push({ c: 'buzzRight', label: '✓ Richtig', cls: 'judge good', key: 'R', live: true });
@@ -1908,8 +2128,11 @@ function controlsModel() {
       }
       if (q.question.type === 'hint' && !q.locked && hintsShown() < filledHints(q.question).length) buttons.push({ c: 'nextHint', label: '🧩 Nächster Hinweis', live: true });
       if (!q.locked) {
-        buttons.push(q.pausedAt ? { c: 'resume', label: '▶ Weiter' } : { c: 'pause', label: '⏸ Pause', cls: 'ghost' });
-        buttons.push({ c: 'addTime', label: '+10 s', cls: 'ghost' });
+        if (canStartSteps()) buttons.push({ c: 'steps', label: '📈 Zeitstrahl starten', cls: 'clock', key: 'S', live: true });
+        if (canStartTimer()) buttons.push({ c: 'timer', label: `⏱ Timer starten (${TIMER_S} s)`, cls: 'clock', key: 'T', live: true });
+        if (q.pausedAt) buttons.push({ c: 'resume', label: '▶ Weiter' });
+        else if (clockRuns(q)) buttons.push({ c: 'pause', label: '⏸ Pause', cls: 'ghost' });
+        if (q.tStart) buttons.push({ c: 'addTime', label: '+10 s', cls: 'ghost' });
         buttons.push({ c: 'lock', label: isBuzzType(q.question) ? 'Buzzer schließen' : 'Antworten schließen', cls: 'ghost' });
       }
       buttons.push({ c: 'skip', label: '⏭ Überspringen', cls: 'ghost' });
@@ -1917,7 +2140,11 @@ function controlsModel() {
       break;
     case 'reveal': {
       let label = 'Weiter';
-      if (q.src === 'game') label = S.game.qi + 1 < g.questions.length ? 'Nächste Frage' : 'Spiel auswerten';
+      if (q.src === 'game') {
+        const more = S.game.qi + 1 < g.questions.length, round = q.question.type === 'round';
+        label = more ? (round ? 'Nächste Runde' : 'Nächste Frage') : 'Spiel auswerten';
+        if (more && round) buttons.push({ c: 'endGame', label: '🏁 Spiel schon entschieden', live: true });
+      }
       if (q.src === 'tie') label = 'Stechen auswerten';
       primary = { label, c: 'afterReveal' };
       break;
@@ -1977,7 +2204,7 @@ function renderControls() {
 
 const UNDOABLE = new Set(['toBoard', 'toEnd', 'nextGame', 'finish', 'beginGame', 'release', 'lock', 'reveal', 'buzzRight', 'buzzWrong',
   'afterReveal', 'manualWin', 'manualTie', 'startTie', 'nextFinal', 'skip', 'addTime', 'toBoardFromEnd', 'standings',
-  'startShow', 'showNext', 'skipShow', 'nextHint']);
+  'startShow', 'showNext', 'skipShow', 'nextHint', 'endGame']);
 
 function command(c) {
   if (UNDOABLE.has(c)) pushUndo(c);
@@ -1986,6 +2213,8 @@ function command(c) {
     case 'pause': pauseTimer(); break;
     case 'resume': resumeTimer(); break;
     case 'addTime': addTime(); break;
+    case 'timer': startTimer(); break;
+    case 'steps': startSteps(); break;
     case 'skip': skipQuestion(); break;
     case 'nextHint': nextHint(); break;
     case 'startShow': startShow(); break;
@@ -2004,7 +2233,8 @@ function command(c) {
     case 'release': releaseAnswers(); break;
     case 'lock': lockQuestion(true); break;
     case 'reveal': reveal(); break;
-    case 'buzzRight': judgeBuzz(true); break;
+    case 'buzzRight': if (!yearEntry()) judgeBuzz(true); break;
+    case 'endGame': if (S.phase === 'reveal' && S.q && S.q.src === 'game') { S.game.qi = curGame().questions.length - 1; finishGameQuestions(); } break;
     case 'buzzWrong': judgeBuzz(false); break;
     case 'afterReveal': afterReveal(); break;
     case 'mtimer': S.manualTimer = { end: Date.now() + Number(curGame().timer) * 1000 }; manualEndPlayed = false; lastTick = null; sfx('start'); update(); break;
@@ -2042,11 +2272,8 @@ export function renderPreview(container, quiz, question, mode = 'q') {
   S = createSession({ ...quiz, games: [{ title: 'Vorschau', questions: [question], type: 'quiz', points: 1 }] }, 'single');
   demo.forEach(p => { S.players[p.id] = p; S.order.push(p.id); S.totals[p.id] = 0; });
   S.game = { idx: 0, qi: 0, correct: {}, doubled: {} };
-  S.q = {
-    src: 'game', question, eligible: demo.map(p => p.id), answers: {}, start: Date.now() - 3000, dur: (Number(question.time) || 20) * 1000,
-    locked: false, result: null, fifty: {}, extra: {}, buzz: null, buzzResult: null, lockedOut: [], marks: {}, hintBonus: 1, pausedAt: Date.now(),
-    shuffle: question.type === 'order' ? shuffle(orderIndices(question)) : null,
-  };
+  const ago = question.type === 'year' ? 18000 : 3000;
+  S.q = { ...blankQ('game', question, demo.map(p => p.id), Date.now() - ago), hintBonus: 1, pausedAt: Date.now(), sStart: Date.now() - ago };
   if (mode === 'reveal') {
     // Beispielantworten, damit die Auflösung etwas zeigt
     const q = S.q;
@@ -2057,10 +2284,13 @@ export function renderPreview(container, quiz, question, mode = 'q') {
       else if (question.type === 'hilo') v = k === 0 ? hiloHigher(question) : !hiloHigher(question);
       else if (question.type === 'estimate') v = Number(question.correct) * (1 + (k - 1) * 0.15) || k;
       else if (question.type === 'order') v = k === 0 ? orderIndices(question) : shuffle(orderIndices(question));
+      else if (question.type === 'song') { v = k === 0 ? { a: question.artist || 'Interpret', t: question.title || 'Titel' } : { a: 'Falsch', t: '' }; q.marks[p.id] = { a: k === 0, t: k === 0 }; }
       else if (isTextType(question)) { v = k === 0 ? question.answer : 'Falsche Antwort'; q.marks[p.id] = k === 0; }
       if (v !== undefined) q.answers[p.id] = { v, ms: 3000 + k * 1000 };
     });
     if (isBuzzType(question)) { q.buzz = demo[0].id; q.buzzResult = 'right'; }
+    if (question.type === 'year') q.guesses = [{ pid: demo[1].id, v: Number(question.correct) - 9, tol: 2 }, { pid: demo[0].id, v: Number(question.correct) + 2, tol: 3 }];
+    if (question.type === 'round') q.marks[demo[0].id] = true;
     S.phase = 'reveal';
     // Wertung wie im Spiel, aber ohne Nebenwirkungen
     reveal.call(null);

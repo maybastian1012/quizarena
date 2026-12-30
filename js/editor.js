@@ -4,12 +4,12 @@ import {
   newGame, newQuestion, normalizeQuiz, normalizeQuestion, parseYouTube, questionWarnings, questionLabel,
   QUESTION_TYPES, TYPE_ICONS, TYPE_HINTS, WIN_MODES, uid,
 } from './model.js';
-import { $, $$, esc, toast, readImage, downloadJSON, slug, OPTION_COLORS, OPTION_LETTERS } from './ui.js';
+import { $, $$, esc, toast, readImage, downloadJSON, slug, OPTION_LETTERS } from './ui.js';
 import { saveMediaFile, bundleQuiz, mediaUrl } from './media.js';
 import { renderPreview } from './host.js';
 import { importExcelInto } from './excel.js';
 
-const ALL_TYPES = ['mc', 'tf', 'estimate', 'order', 'buzzer', 'hint', 'reveal', 'text', 'hilo'];
+const ALL_TYPES = ['mc', 'tf', 'estimate', 'order', 'buzzer', 'hint', 'reveal', 'text', 'hilo', 'year', 'song', 'round'];
 const MAX_MEDIA_MB = 200;
 
 let quiz = null;
@@ -29,9 +29,11 @@ export async function startEditor(el, id) {
   root.addEventListener('input', onInput);
   root.addEventListener('change', onChange);
   root.addEventListener('click', onClick);
+  document.addEventListener('paste', onPaste);
 }
 
 export function stopEditor() {
+  document.removeEventListener('paste', onPaste);
   if (!root) return;
   flush();
   root.removeEventListener('input', onInput);
@@ -227,7 +229,7 @@ function questionCard(q, p, label, pos) {
        <button class="btn tiny ghost" data-act="dupQ" data-path="${pos.path}" data-i="${pos.j}" title="Duplizieren">⧉</button>
        <button class="btn tiny danger" data-act="del" data-path="${pos.path}" data-i="${pos.j}" title="Löschen">✕</button>`
     : `<button class="btn tiny danger" data-act="delTie" data-path="${p}" title="Löschen">✕</button>`;
-  return `<div class="q ${isOpen ? 'open' : ''}">
+  return `<div class="q ${isOpen ? 'open' : ''}" data-qpath="${p}">
     <div class="q-head" data-act="toggleQ" data-id="${q.id}">
       <span class="q-num">${label}</span><span class="q-ic" title="${QUESTION_TYPES[q.type]}">${TYPE_ICONS[q.type]}</span>
       <span class="q-sum"><span class="q-type">${QUESTION_TYPES[q.type]}</span><span class="q-txt">${esc(questionLabel(q))}</span></span>
@@ -242,7 +244,8 @@ function questionCard(q, p, label, pos) {
 }
 
 function questionBody(q, p, warns) {
-  const time = `<div class="num-field"><label>Zeit (Sek.)</label><input type="number" min="5" data-bind="${p}.time" data-num value="${q.time}"></div>`;
+  // Nur Runden und Bilder haben eine eigene Zeit. Sonst startet der Spielleiter den Timer (30 s) selbst.
+  const time = !['round', 'reveal'].includes(q.type) ? '' : `<div class="num-field"><label>${q.type === 'round' ? 'Timer (Sek., 0 = keiner)' : 'Bild ist scharf nach (Sek.)'}</label><input type="number" min="${q.type === 'round' ? 0 : 5}" data-bind="${p}.time" data-num value="${q.time}"></div>`;
   const textField = `<div class="field grow"><label>${q.type === 'hilo' ? 'Fragetext' : 'Frage'}</label><textarea data-bind="${p}.text" rows="2" placeholder="Fragetext">${esc(q.text)}</textarea></div>`;
   const answerAlt = `<div class="row">
       <div class="field grow"><label>Lösung</label><input type="text" data-bind="${p}.answer" value="${esc(q.answer || '')}"></div>
@@ -252,12 +255,32 @@ function questionBody(q, p, warns) {
       <button class="${q.mode !== 'text' ? 'on' : ''}" data-act="setVal" data-path="${p}.mode" data-val="buzzer">🔔 Buzzer (laut sagen, du wertest)</button>
       <button class="${q.mode === 'text' ? 'on' : ''}" data-act="setVal" data-path="${p}.mode" data-val="text">✍ Freitext (alle tippen)</button></div></div>`;
 
+  const typeRow = p.startsWith('tiebreakers') || p.endsWith('.tiebreaker') ? '' : `<div class="field"><label>Fragetyp</label><select data-qtype="${p}">${ALL_TYPES.map(t => `<option value="${t}" ${t === q.type ? 'selected' : ''}>${TYPE_ICONS[t]} ${QUESTION_TYPES[t]}</option>`).join('')}</select></div>`;
+
   let answer = '';
   switch (q.type) {
+    case 'year':
+      answer = `<div class="row">
+          <div class="num-field"><label>Gesuchtes Jahr</label><input type="number" data-bind="${p}.correct" data-num value="${q.correct}"></div>
+          <div class="num-field"><label>1 Jahr mehr Spielraum alle … Sek.</label><input type="number" min="1" data-bind="${p}.every" data-num value="${q.every}"></div>
+          <div class="num-field"><label>Höchstens ± Jahre</label><input type="number" min="0" data-bind="${p}.maxTol" data-num value="${q.maxTol}"></div>
+          <div class="num-field"><label>Punkte bei exaktem Jahr</label><input type="number" min="1" data-bind="${p}.exactPoints" data-num value="${q.exactPoints}"></div></div>
+        <p class="muted sm">Zuerst zählt nur das exakte Jahr. Der Spielraum wächst, sobald du den Zeitstrahl startest. Der Timer (30 Sek.) ist ein eigener Knopf. Wer buzzert, hat 20 Sekunden zum Eintippen. Falsch = für diese Frage raus, die anderen raten weiter.</p>`;
+      break;
+    case 'song':
+      answer = `<div class="row"><div class="field grow"><label>Interpret (optional)</label><input type="text" data-bind="${p}.artist" value="${esc(q.artist || '')}"></div>
+          <div class="field grow"><label>Auch richtig (mit | trennen)</label><input type="text" data-bind="${p}.artistAlt" value="${esc(q.artistAlt || '')}"></div></div>
+        <div class="row"><div class="field grow"><label>Titel (optional)</label><input type="text" data-bind="${p}.title" value="${esc(q.title || '')}"></div>
+          <div class="field grow"><label>Auch richtig (mit | trennen)</label><input type="text" data-bind="${p}.titleAlt" value="${esc(q.titleAlt || '')}"></div></div>
+        <p class="muted sm">Trägst du Interpret und Titel ein, schlägt die App die Wertung vor. Leer geht auch: Dann hakst du am Spielleiter-Handy selbst ab.</p>`;
+      break;
+    case 'round':
+      answer = '<p class="muted sm">Am Handy tippt niemand. Du wählst nach jeder Runde am Spielleiter-Handy den Sieger. Für „Best of 5“ fünf solche Runden anlegen.</p>';
+      break;
     case 'mc':
       answer = `<label>Antworten – richtige Antwort links anklicken</label><div class="opts">${q.options.map((o, k) => `
         <div class="opt ${q.correct === k ? 'is-right' : ''}"><input type="radio" name="r-${q.id}" data-bind="${p}.correct" data-num value="${k}" ${q.correct === k ? 'checked' : ''} title="Richtige Antwort">
-          <span class="letter" style="background:${OPTION_COLORS[k]}">${OPTION_LETTERS[k]}</span>
+          <span class="letter plain">${OPTION_LETTERS[k]}</span>
           <input type="text" data-bind="${p}.options.${k}" value="${esc(o)}" placeholder="Antwort ${OPTION_LETTERS[k]}${k > 1 ? ' (optional)' : ''}"></div>`).join('')}</div>`;
       break;
     case 'tf':
@@ -277,7 +300,7 @@ function questionBody(q, p, warns) {
         ${q.items.length < 6 ? `<button class="btn small ghost" data-act="addItem" data-path="${p}" data-list="items">+ Eintrag</button>` : ''}`;
       break;
     case 'buzzer':
-      answer = `${answerAlt}<p class="muted sm">Wer zuerst buzzert, antwortet laut. Falsch = Minuspunkt, die Frage ist dann vorbei. Die Zeit ist das Buzzer-Fenster.</p>`;
+      answer = `${answerAlt}<p class="muted sm">Wer zuerst buzzert, antwortet laut. Falsch = Minuspunkt, die Frage ist dann vorbei.</p>`;
       break;
     case 'hint':
       answer = `<label>Hinweise (vom schwersten zum leichtesten)</label>
@@ -311,9 +334,10 @@ function questionBody(q, p, warns) {
     ? (q.image ? `<div class="media-box"><img class="thumb big" src="${q.image}" alt=""><button class="btn small danger" data-act="imgDel" data-path="${p}">Bild entfernen</button></div>`
       : `<label class="drop">🖼 Bild auswählen (Pflicht)<input type="file" accept="image/*" data-img="${p}" hidden></label>`)
     : (q.image ? `<div class="media-box"><img class="thumb" src="${q.image}" alt=""><button class="btn small danger" data-act="imgDel" data-path="${p}">Bild entfernen</button></div>`
-      : `<label class="btn small ghost">🖼 Bild<input type="file" accept="image/*" data-img="${p}" hidden></label>`);
+      : `<label class="btn small ghost">🖼 Bild<input type="file" accept="image/*" data-img="${p}" hidden></label><span class="muted sm">oder Bild kopieren und hier Strg+V</span>`);
 
   return `
+    ${typeRow}
     ${warns.length ? `<div class="notice small">⚠ ${esc(warns.join(' · '))}</div>` : ''}
     <div class="row">${textField}${time}</div>
     ${q.type === 'reveal' ? `<div class="field">${imageField}</div>` : ''}
@@ -403,6 +427,37 @@ function valueOf(el) {
   return el.value;
 }
 
+// Fragetyp wechseln: Text, Medien und passende Lösungen bleiben erhalten
+function convertType(path, type) {
+  const old = get(path);
+  const q = newQuestion(type);
+  const fresh = newQuestion(old.type);
+  ['id', 'image', 'media', 'mediaFirst', 'notes'].forEach(k => { q[k] = old[k]; });
+  if (old.text && old.text !== fresh.text) q.text = old.text;
+  const answer = old.type === 'mc' ? old.options[old.correct] : old.answer;
+  if ('answer' in q && answer) q.answer = answer;
+  if ('alternatives' in q && old.alternatives) q.alternatives = old.alternatives;
+  if (type === 'mc' && answer) q.options[0] = answer;
+  if (['estimate', 'year'].includes(type) && ['estimate', 'year'].includes(old.type)) q.correct = old.correct;
+  set(path, q);
+}
+
+// Kopiertes Bild (z. B. Screenshot) in die Frage einfügen, in der gerade der Cursor steht – sonst in die einzige offene
+async function onPaste(e) {
+  const item = [...((e.clipboardData && e.clipboardData.items) || [])].find(i => i.type.startsWith('image/'));
+  if (!item || !root) return;
+  const open = $$('.q.open', root);
+  const box = (e.target.closest && e.target.closest('.q.open')) || (open.length === 1 ? open[0] : null);
+  if (!box) { toast('Bitte erst in die gewünschte Frage klicken, dann einfügen.'); return; }
+  e.preventDefault();
+  try {
+    set(box.dataset.qpath + '.image', await readImage(item.getAsFile()));
+    scheduleSave();
+    render();
+    toast('Bild eingefügt');
+  } catch (err) { toast(err.message); }
+}
+
 function onInput(e) {
   const el = e.target;
   if (!el.dataset.bind || el.type === 'radio' || el.type === 'checkbox' || el.tagName === 'SELECT') return;
@@ -418,6 +473,12 @@ function onInput(e) {
 
 async function onChange(e) {
   const el = e.target;
+  if (el.dataset.qtype) {
+    convertType(el.dataset.qtype, el.value);
+    scheduleSave();
+    render();
+    return;
+  }
   if ('excel' in el.dataset) {
     const file = el.files && el.files[0];
     if (!file) return;

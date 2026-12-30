@@ -48,7 +48,7 @@ const GUIDE = [
   ['Lösung', 'Multiple Choice: Buchstabe (A–D). Wahr/Falsch: wahr oder falsch. Schätzfrage: Zahl. Buzzer/Hinweis/Bild/Freitext: Lösungstext.'],
   ['Auch richtig', 'Weitere akzeptierte Antworten, mit | getrennt (für Freitext-Vorschläge).'],
   ['Einheit', 'Optional, z. B. km oder Mio.'],
-  ['Zeit', 'Sekunden für die Frage (bei „Manuell“: Timer, 0 = aus).'],
+  ['Zeit', 'Nur für „Bild aufdecken“ (Sekunden, bis das Bild scharf ist) und „Manuell“ (Timer, 0 = aus). Alle anderen Fragen laufen ohne Zeit, der Spielleiter startet bei Bedarf 30 Sekunden.'],
   ['Modus', 'Nur Hinweis-Raten und Bild aufdecken: Buzzer oder Freitext.'],
   ['Punkte', 'Punkte für den Spielsieg (erste Zeile eines Spiels zählt).'],
   ['Notiz', 'Moderationsnotiz – nur auf dem Spielleiter-Handy sichtbar.'],

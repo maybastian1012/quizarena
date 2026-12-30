@@ -12,9 +12,12 @@ export const QUESTION_TYPES = {
   reveal: 'Bild aufdecken',
   text: 'Freitext',
   hilo: 'Höher oder tiefer',
+  year: 'Jahreszahl (Buzzer)',
+  song: 'Song erkennen',
+  round: 'Runde (Spielleiter wertet)',
 };
 
-export const TYPE_ICONS = { mc: '🔤', tf: '✔', estimate: '🎯', order: '↕', buzzer: '🔔', hint: '🧩', reveal: '🖼', text: '✍', hilo: '⇅' };
+export const TYPE_ICONS = { mc: '🔤', tf: '✔', estimate: '🎯', order: '↕', buzzer: '🔔', hint: '🧩', reveal: '🖼', text: '✍', hilo: '⇅', year: '📅', song: '🎵', round: '🏁' };
 
 export const TYPE_HINTS = {
   mc: 'Bis zu vier Antworten, eine ist richtig.',
@@ -26,10 +29,17 @@ export const TYPE_HINTS = {
   reveal: 'Ein Bild wird von verpixelt zu scharf. Per Buzzer oder Freitext raten.',
   text: 'Alle tippen eine Antwort ein, du hakst die richtigen ab.',
   hilo: 'Startwert ist bekannt – liegt der zweite Wert höher oder tiefer?',
+  year: 'Erst zählt nur das exakte Jahr, dann wächst der Spielraum. Wer buzzert, muss tippen.',
+  song: 'Du spielst den Song ab, alle tippen Interpret und Titel. Je 1 Punkt.',
+  round: 'Für Best-of-Spiele: Du tippst nach jeder Runde den Sieger an.',
 };
 
+// start = Vorgabe beim Einrichten eines Abends
 export const JOKERS = {
-  double: { label: 'Verdoppeln', icon: '⚡', hint: 'Nach der Spielankündigung: Sieg zählt doppelt' },
+  double: { label: 'Spiel verdoppeln', icon: '⚡', start: 1, hint: 'Bei der Spielankündigung: Sieg in diesem Spiel zählt doppelt' },
+  steal: { label: 'Antwort klauen', icon: '🕵', start: 1, hint: 'Übernimmt blind die Antwort eines Gegners' },
+  block: { label: 'Gegner sperren', icon: '🚫', start: 1, hint: 'Die Antwort eines Gegners zählt bei dieser Frage nicht' },
+  boost: { label: 'Frage doppelt', icon: '✌', start: 1, hint: 'Richtige Antwort bringt bei dieser Frage doppelte Punkte' },
   fifty: { label: '50:50', icon: '½', hint: 'Multiple Choice: falsche Antworten verschwinden' },
   time: { label: 'Zusatzzeit', icon: '⏱', hint: '10 Sekunden mehr Zeit bei einer Frage' },
 };
@@ -52,13 +62,19 @@ export function newQuestion(type = 'mc') {
   if (type === 'hint') { q.hints = ['', '', '', '']; q.answer = ''; q.alternatives = ''; q.mode = 'buzzer'; q.hintEvery = 10; q.time = 50; q.text = 'Wer oder was ist gesucht?'; }
   if (type === 'reveal') { q.answer = ''; q.alternatives = ''; q.mode = 'buzzer'; q.time = 30; q.text = 'Was ist auf dem Bild?'; }
   if (type === 'text') { q.answer = ''; q.alternatives = ''; q.time = 30; }
+  if (type === 'year') { q.correct = 2000; q.every = 5; q.maxTol = 10; q.exactPoints = 2; q.from = 1960; q.to = 2026; q.time = 60; }
+  if (type === 'song') { q.text = 'Wer singt das und wie heißt der Song?'; q.artist = ''; q.artistAlt = ''; q.title = ''; q.titleAlt = ''; q.time = 60; }
+  if (type === 'round') { q.time = 0; q.text = 'Wer gewinnt die Runde?'; }
   if (type === 'hilo') { q.refLabel = ''; q.refValue = 0; q.itemLabel = ''; q.itemValue = 0; q.unit = ''; q.time = 15; }
   return q;
 }
 
 // Fragen, bei denen der Spielleiter werten muss
-export const isBuzzType = q => q.type === 'buzzer' || ((q.type === 'hint' || q.type === 'reveal') && q.mode !== 'text');
+export const isBuzzType = q => q.type === 'buzzer' || q.type === 'year' || ((q.type === 'hint' || q.type === 'reveal') && q.mode !== 'text');
 export const isTextType = q => q.type === 'text' || ((q.type === 'hint' || q.type === 'reveal') && q.mode === 'text');
+
+// Jahreszahl: erlaubte Abweichung nach ms Millisekunden Spielzeit
+export const yearTol = (q, ms) => Math.min(Number(q.maxTol) || 0, Math.floor(Math.max(0, ms) / 1000 / (Number(q.every) || 5)));
 
 // YouTube-Link zerlegen: Video-ID und Startzeit (t=…)
 export function parseYouTube(url) {
@@ -115,6 +131,7 @@ export function newQuiz(title = 'Neuer Spieleabend', games = 10) {
   return {
     id: uid(),
     title,
+    mode: 'single',  // Vorgabe beim Einrichten: 'single' | 'team'
     tagline: '',     // Untertitel fürs Intro
     updatedAt: Date.now(),
     games: Array.from({ length: games }, (_, i) => newGame(i + 1)),
@@ -206,6 +223,9 @@ export function correctText(q) {
   if (q.type === 'tf') return q.correct ? 'Wahr' : 'Falsch';
   if (q.type === 'order') return orderIndices(q).map(i => q.items[i]).join(' → ');
   if (['buzzer', 'hint', 'reveal', 'text'].includes(q.type)) return q.answer || '–';
+  if (q.type === 'year') return String(q.correct);
+  if (q.type === 'song') return [q.artist, q.title].map(s => String(s || '').trim()).filter(Boolean).join(' – ') || 'laut Playlist';
+  if (q.type === 'round') return 'Du trägst den Sieger der Runde ein';
   if (q.type === 'hilo') return `${hiloHigher(q) ? '▲ Mehr' : '▼ Weniger'} – ${q.itemLabel}: ${formatNumber(q.itemValue)}${q.unit ? ' ' + q.unit : ''}`;
   return formatNumber(q.correct) + (q.unit ? ' ' + q.unit : '');
 }

@@ -134,7 +134,7 @@ async function renderSetup(id) {
   const quiz = normalizeQuiz(raw);
   const warnings = validateQuiz(quiz);
   const session = await kvGet('session');
-  const jokers = { double: 1, fifty: 1, time: 1 };
+  const jokers = Object.fromEntries(Object.entries(JOKERS).map(([k, j]) => [k, j.start || 0]));
   const nq = quiz.games.reduce((s, g) => s + g.questions.length, 0);
   app.innerHTML = `<div class="setup">
     <a class="btn small ghost" href="#">← Übersicht</a>
@@ -148,8 +148,8 @@ async function renderSetup(id) {
     <section class="setup-step">
       <h3><span class="step-n">1</span> Wer spielt?</h3>
       <div class="choice-row">
-        <label class="choice"><input type="radio" name="mode" value="single" checked><span class="ch-i">🙋</span><b>Einzelspieler</b><small>jede Person mit eigenem Handy</small></label>
-        <label class="choice"><input type="radio" name="mode" value="team"><span class="ch-i">👥</span><b>Teams</b><small>ein Handy pro Team</small></label>
+        <label class="choice"><input type="radio" name="mode" value="single" ${quiz.mode === 'team' ? '' : 'checked'}><span class="ch-i">🙋</span><b>Einzelspieler</b><small>jede Person mit eigenem Handy</small></label>
+        <label class="choice"><input type="radio" name="mode" value="team" ${quiz.mode === 'team' ? 'checked' : ''}><span class="ch-i">👥</span><b>Teams</b><small>ein Handy pro Team</small></label>
       </div>
     </section>
 
@@ -159,7 +159,7 @@ async function renderSetup(id) {
         <div class="grow"><b>${j.icon} ${j.label}</b><div class="muted sm">${j.hint}</div></div>
         <div class="stepper"><button data-step="${k}" data-d="-1">−</button><span id="jv-${k}">${jokers[k]}</span><button data-step="${k}" data-d="1">+</button></div>
       </div>`).join('')}
-      <p class="muted sm">0 = Joker nicht verwenden. Eingesetzt werden die Joker über die Handys.</p>
+      <p class="muted sm">0 = Joker nicht verwenden. Joker werden verdeckt am Handy gesetzt. Die anderen erfahren es erst bei der Auflösung, der Spielleiter sieht sie sofort. Klauen und Sperren gehen nicht bei Buzzer-Fragen.</p>
     </section>
 
     ${session ? `<div class="notice">Es läuft noch ein Abend (${esc(session.quiz.title)}). Beim Start eines neuen wird er verworfen.</div>` : ''}

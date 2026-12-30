@@ -1,7 +1,8 @@
 // Handy-Ansicht: beitreten (mit Selfie), antworten, buzzern, Joker setzen – oder Spielleiter.
 import { createClient } from './net.js';
-import { $, esc, squareImage, OPTION_COLORS, OPTION_LETTERS } from './ui.js';
+import { $, esc, squareImage, OPTION_LETTERS } from './ui.js';
 import { renderGm } from './gm.js';
+import { JOKERS } from './model.js';
 
 const app = $('#app');
 const params = new URLSearchParams(location.search);
@@ -27,6 +28,7 @@ let lastKey = null;
 let order = { qid: null, seq: [] }; // Reihenfolge-Frage: getippte Reihenfolge
 let choice = { qid: null, v: null };  // MC/WF/Höher-Tiefer: angetippt, aber noch nicht bestätigt
 let armedDouble = false;
+let armedJoker = null;  // Klauen/Sperren/Frage doppelt: angetippt, aber noch nicht bestätigt
 let isGm = false;
 let pendingPhoto = null;
 
@@ -227,10 +229,10 @@ function viewKey(v) {
   if (v.phase === 'q' && v.q) {
     const q = v.q;
     return ['q', q.id, q.run, q.answered, q.locked, q.waiting, q.paused, q.out, q.hints ? q.hints.length : '', q.options ? q.options.length : '',
-      q.buzz ? q.buzz.name : '', q.usedFifty, q.usedTime, q.jokers ? `${q.jokers.fifty}/${q.jokers.time}` : '-', sentFor, buzzedFor].join('|');
+      q.buzz ? q.buzz.name : '', q.usedFifty, q.usedTime, JSON.stringify(q.jokers || {}), q.entry, q.boost, q.blocking, q.stole, armedJoker, sentFor, buzzedFor].join('|');
   }
   if (v.phase === 'intro') return ['intro', v.title, v.double ? `${v.double.left}/${v.double.used}` : '', armedDouble].join('|');
-  if (v.phase === 'reveal' && v.r) return ['reveal', v.r.id, v.r.good, v.r.penalty].join('|');
+  if (v.phase === 'reveal' && v.r) return ['reveal', v.r.id, v.r.good, v.r.penalty, v.r.pts].join('|');
   if (v.phase === 'rehearsal') return ['reh', v.rehearsal && v.rehearsal.ready].join('|');
   return null;
 }
@@ -243,7 +245,7 @@ function onView(v) {
       if (navigator.vibrate) navigator.vibrate(60);
       order = { qid: v.q.id, seq: [] };
       // neue Runde (auch dieselbe Frage noch einmal): alte Eingaben vergessen
-      sentFor = null; buzzedFor = null; choice = { qid: null, v: null };
+      sentFor = null; buzzedFor = null; armedJoker = null; choice = { qid: null, v: null };
     }
     lastQ = v.q.run;
   } else lastQ = null;
@@ -253,7 +255,8 @@ function onView(v) {
   if (key && key === lastKey) {
     const topEl = document.querySelector('.phone-top');
     if (topEl) topEl.innerHTML = topBar(v);
-    if (v.q && !v.q.locked && !v.q.waiting) animateTimer(v.q);
+    const tol = $('#ptol'); if (tol && v.q) tol.textContent = tolText(v.q.tol);
+    if (v.q && !v.q.locked && !v.q.waiting) { const t = $('.p-timer'); if (t) t.classList.toggle('off', !v.q.timed); animateTimer(v.q); }
     return;
   }
   lastKey = key;
@@ -265,7 +268,7 @@ function topBar(v) {
   let right = `${me.total ?? 0} ${me.total === 1 ? 'Punkt' : 'Punkte'}`;
   if (v.final) right = v.final.lives !== undefined ? `❤ ${v.final.lives}` : `Finale ${v.final.score}${v.final.target ? '/' + v.final.target : ''}`;
   const j = me.jokers || {};
-  const jk = [['double', '⚡'], ['fifty', '½'], ['time', '⏱']].filter(([k]) => j[k] > 0).map(([k, i]) => `${i}${j[k] > 1 ? j[k] : ''}`).join(' ');
+  const jk = Object.entries(JOKERS).map(([k, x]) => [k, x.icon]).filter(([k]) => j[k] > 0).map(([k, i]) => `${i}${j[k] > 1 ? j[k] : ''}`).join(' ');
   const photo = store.getItem('qa-photo');
   const av = photo ? `<img class="p-av" src="${photo}" alt="">` : `<span class="dot" style="background:${me.color || '#888'}"></span>`;
   return `<span class="me">${av}${esc(me.name || '')}${jk ? ` <span class="p-jk">${jk}</span>` : ''}</span><span class="p-score">${right}${me.rank && !v.final ? ` · Platz ${me.rank}` : ''}</span>`;
@@ -276,8 +279,7 @@ function render() {
   const v = view;
   if (!v) return;
   // angefangene Eingaben retten
-  const inp = $('#est') || $('#txt');
-  const keep = inp ? { id: inp.id, qid: inp.dataset.qid, val: inp.value } : null;
+  const keep = [...document.querySelectorAll('.p-input[data-qid]')].map(i => ({ id: i.id, qid: i.dataset.qid, val: i.value, focus: i === document.activeElement }));
 
   let main;
   if (v.phase === 'q' && v.q) main = renderQuestion(v.q);
@@ -289,8 +291,12 @@ function render() {
   app.innerHTML = page(topBar(v), main, `ph-${v.phase}`);
   renderStatus();
   bind();
-  const inp2 = keep && $('#' + keep.id);
-  if (inp2 && keep.qid === inp2.dataset.qid) inp2.value = keep.val;
+  keep.forEach(k => {
+    const i = $('#' + k.id);
+    if (!i || i.dataset.qid !== k.qid) return;
+    i.value = k.val;
+    if (k.focus) i.focus();
+  });
   if (v.phase === 'q' && v.q && !v.q.locked && !v.q.waiting) animateTimer(v.q);
 }
 
@@ -321,11 +327,19 @@ function renderIntro(v) {
   return `${waitScreen(v)}${joker}`;
 }
 
+const tolText = t => (t ? `Spielraum: ± ${t} ${t === 1 ? 'Jahr' : 'Jahre'}` : 'Nur das exakte Jahr zählt');
+
 function jokerBar(q) {
   if (!q.jokers) return '';
-  const b = [];
-  if (q.jokers.fifty > 0) b.push(`<button class="btn small p-jbtn" data-joker="fifty">½ 50:50 (${q.jokers.fifty})</button>`);
-  if (q.jokers.time > 0) b.push(`<button class="btn small p-jbtn" data-joker="time">⏱ +10 s (${q.jokers.time})</button>`);
+  if (armedJoker && q.jokers[armedJoker] > 0) {
+    const j = JOKERS[armedJoker];
+    const go = armedJoker === 'boost'
+      ? '<button class="btn p-jgo" data-jgo="">Ja, Frage doppelt werten</button>'
+      : q.rivals.map(r => `<button class="btn p-jgo" data-jgo="${esc(r.id)}">${armedJoker === 'steal' ? 'Bei' : ''} ${esc(r.name)} ${armedJoker === 'steal' ? 'klauen' : 'sperren'}</button>`).join('');
+    return `<div class="p-jarm"><b>${j.icon} ${j.label}</b><small>${j.hint}. Die Gegner sehen es erst bei der Auflösung.</small>${go}<button class="btn small ghost" data-jcancel>Doch nicht</button></div>`;
+  }
+  const b = Object.entries(JOKERS).filter(([k]) => q.jokers[k] > 0)
+    .map(([k, j]) => `<button class="btn small p-jbtn" data-joker="${k}">${j.icon} ${j.label}${q.jokers[k] > 1 ? ` (${q.jokers[k]})` : ''}</button>`);
   return b.length ? `<div class="p-jokers">${b.join('')}</div>` : '';
 }
 
@@ -337,25 +351,37 @@ function hintsList(q) {
 
 function renderQuestion(q) {
   const head = `<div class="p-qtext">${esc(q.text)}</div>`;
+  if (q.input === 'round') return `<div class="big-icon">🏁</div><h1>${esc(q.text)}</h1><p class="muted lead">Handy weglegen – jetzt wird gespielt!</p>`;
   if (q.waiting) return `<div class="big-icon">👀</div><h1>Gut aufpassen!</h1><p class="muted lead">Schau auf den großen Bildschirm. Gleich geht es los.</p>`;
-  const timer = `<div class="p-timer"><i id="ptimer"></i></div>`;
+  const timer = `<div class="p-timer ${q.timed ? '' : 'off'}"><i id="ptimer"></i></div>`;
   const look = q.type === 'reveal' ? '<div class="p-look">🖼 Schau auf den großen Bildschirm</div>' : '';
 
+  const active = `${q.usedFifty ? '<span class="p-used">½ 50:50 aktiv</span>' : ''}${q.usedTime ? '<span class="p-used">⏱ +10 s aktiv</span>' : ''}${q.boost ? '<span class="p-used">✌ Frage zählt doppelt</span>' : ''}${q.blocking ? `<span class="p-used">🚫 ${esc(q.blocking)} gesperrt</span>` : ''}`;
+  const used = active ? `<div>${active}</div>` : '';
+
   if (q.input === 'buzz') {
+    if (q.entry) {
+      if (sentFor === q.id) return '<div class="big-icon">📅</div><h1>Gesendet …</h1>';
+      return `${timer}${head}<div class="p-tol">${tolText(q.tol)}</div>
+        <input type="text" inputmode="numeric" id="est" data-qid="${q.id}" class="p-input" placeholder="Jahr, z. B. 1994" maxlength="4" autocomplete="off">
+        <button class="btn primary big" id="send">Jahr abschicken</button>`;
+    }
     if (q.out) return `<div class="big-icon">🙈</div><h1>Leider falsch</h1><p class="muted lead">Bei dieser Frage bist du raus. Die anderen raten weiter.</p>${hintsList(q)}`;
     if (q.buzz) {
       return q.buzz.me
         ? '<div class="big-icon">🎤</div><h1>Du bist dran!</h1><p class="muted lead">Sag deine Antwort laut.</p>'
         : `<div class="big-icon">🔔</div><h1>${esc(q.buzz.name)} hat gebuzzert</h1>${hintsList(q)}`;
     }
-    if (q.locked) return `<div class="big-icon">⌛</div><h1>Zeit abgelaufen</h1>${hintsList(q)}`;
+    if (q.locked) return `<div class="big-icon">⌛</div><h1>${q.timed ? 'Zeit abgelaufen' : 'Buzzer geschlossen'}</h1>${hintsList(q)}`;
     if (buzzedFor === q.id) return '<div class="big-icon">🔔</div><h1>Gebuzzert …</h1>';
-    return `${timer}${head}${look}${hintsList(q)}<button class="p-buzz" id="buzz">BUZZ!</button>`;
+    return `${timer}${head}${q.tol !== null ? `<div class="p-tol" id="ptol">${tolText(q.tol)}</div>` : ''}${used}${look}${hintsList(q)}<button class="p-buzz" id="buzz">BUZZ!</button>${jokerBar(q)}`;
   }
+
+  if (q.stole) return `<div class="big-icon">🕵</div><h1>Geklaut!</h1><p class="muted lead">Du übernimmst die Antwort von ${esc(q.stole)}. Lass dir nichts anmerken.</p>`;
 
   const answered = q.answered || sentFor === q.id;
   if (answered) return `<div class="big-icon">✅</div><h1>Antwort gesendet</h1><p class="muted lead">Warte auf die Auflösung …</p>${hintsList(q)}`;
-  if (q.locked) return `<div class="big-icon">⌛</div><h1>Zeit abgelaufen</h1>`;
+  if (q.locked) return `<div class="big-icon">⌛</div><h1>${q.timed ? 'Zeit abgelaufen' : 'Antworten geschlossen'}</h1>`;
 
   let input;
   if (q.type === 'mc' && choice.qid === q.id && !q.options.some(o => o.i === choice.v)) choice = { qid: null, v: null };
@@ -363,14 +389,14 @@ function renderQuestion(q) {
   const sel = v => (picked !== null && String(picked) === String(v) ? 'sel' : picked !== null ? 'unsel' : '');
   const confirmBtn = `<button class="btn primary big p-confirm" id="confirm" ${picked === null ? 'disabled' : ''}>${picked === null ? 'Antwort antippen …' : 'Antwort bestätigen ✓'}</button>`;
   if (q.input === 'mc') {
-    input = `<div class="p-answers">${q.options.map(o => `<button class="p-ans ${sel(o.i)}" data-v="${o.i}" style="background:${OPTION_COLORS[o.i]}"><span class="l">${OPTION_LETTERS[o.i]}</span><span class="t">${esc(o.t)}</span></button>`).join('')}</div>${confirmBtn}`;
+    input = `<div class="p-answers">${q.options.map(o => `<button class="p-ans ${sel(o.i)}" data-v="${o.i}"><span class="l">${OPTION_LETTERS[o.i]}</span><span class="t">${esc(o.t)}</span></button>`).join('')}</div>${confirmBtn}`;
   } else if (q.input === 'tf') {
-    input = `<div class="p-answers two"><button class="p-ans ${sel(true)}" data-v="true" style="background:${OPTION_COLORS[3]}"><span class="l">✓</span><span class="t">Wahr</span></button>
-      <button class="p-ans ${sel(false)}" data-v="false" style="background:${OPTION_COLORS[0]}"><span class="l">✗</span><span class="t">Falsch</span></button></div>${confirmBtn}`;
+    input = `<div class="p-answers two"><button class="p-ans ${sel(true)}" data-v="true"><span class="l">✓</span><span class="t">Wahr</span></button>
+      <button class="p-ans ${sel(false)}" data-v="false"><span class="l">✗</span><span class="t">Falsch</span></button></div>${confirmBtn}`;
   } else if (q.input === 'hilo') {
     input = `<div class="p-hilo"><span>${esc(q.hilo.ref)}</span><b>${esc(q.hilo.refValue)} ${esc(q.hilo.unit)}</b><span class="vs">vs.</span><span>${esc(q.hilo.item)}</span><b>?</b></div>
-      <div class="p-answers two"><button class="p-ans ${sel(true)}" data-v="true" style="background:${OPTION_COLORS[3]}"><span class="l">▲</span><span class="t">Mehr / höher</span></button>
-      <button class="p-ans ${sel(false)}" data-v="false" style="background:${OPTION_COLORS[0]}"><span class="l">▼</span><span class="t">Weniger / tiefer</span></button></div>${confirmBtn}`;
+      <div class="p-answers two"><button class="p-ans ${sel(true)}" data-v="true"><span class="l">▲</span><span class="t">Mehr / höher</span></button>
+      <button class="p-ans ${sel(false)}" data-v="false"><span class="l">▼</span><span class="t">Weniger / tiefer</span></button></div>${confirmBtn}`;
   } else if (q.input === 'order') {
     const seq = order.qid === q.id ? order.seq : [];
     input = `<div class="muted sm">Tippe die Einträge in der richtigen Reihenfolge an.</div>
@@ -382,6 +408,10 @@ function renderQuestion(q) {
         <button class="btn" id="oreset" ${seq.length ? '' : 'disabled'}>Zurücksetzen</button>
         <button class="btn primary" id="osend" ${seq.length === q.items.length ? '' : 'disabled'}>Abschicken</button>
       </div>`;
+  } else if (q.input === 'song') {
+    input = `<input type="text" id="sa" data-qid="${q.id}" class="p-input" placeholder="Interpret" autocomplete="off" maxlength="80">
+      <input type="text" id="st" data-qid="${q.id}" class="p-input" placeholder="Titel" autocomplete="off" maxlength="80">
+      <button class="btn primary big" id="ssend">Antwort abschicken</button>`;
   } else if (q.input === 'text') {
     input = `${look}${hintsList(q)}<input type="text" id="txt" data-qid="${q.id}" class="p-input" placeholder="Deine Antwort" autocomplete="off" autocapitalize="sentences" maxlength="80">
       <button class="btn primary big" id="tsend">Antwort abschicken</button>`;
@@ -390,12 +420,18 @@ function renderQuestion(q) {
       ${q.unit ? `<div class="muted">in ${esc(q.unit)}</div>` : ''}
       <button class="btn primary big" id="send">Abschicken</button>`;
   }
-  const used = `${q.usedFifty ? '<span class="p-used">½ 50:50 aktiv</span>' : ''}${q.usedTime ? '<span class="p-used">⏱ +10 s aktiv</span>' : ''}`;
-  return `${timer}${head}${used ? `<div>${used}</div>` : ''}${input}${jokerBar(q)}`;
+  return `${timer}${head}${used}${input}${jokerBar(q)}`;
 }
 
 function renderReveal(r) {
   let inner;
+  if (r.type === 'round') {
+    return `<div class="big-icon">${r.good ? '🎉' : '🏁'}</div>${r.good ? '<div class="verdict good">Runde gewonnen!</div>' : '<h1>Runde vorbei</h1>'}`;
+  }
+  const extra = `${r.good && r.pts > 1 ? `<p class="p-plus">+${r.pts} Punkte${r.boost ? ' (✌ doppelt)' : ''}</p>` : ''}
+    ${r.blockedBy ? `<p class="p-life">🚫 ${esc(r.blockedBy)} hat euch gesperrt – die Antwort zählt nicht.</p>` : ''}
+    ${r.stole ? `<p class="muted">🕵 Geklaut bei ${esc(r.stole)}</p>` : ''}
+    ${r.stolenBy ? `<p class="muted">🕵 ${esc(r.stolenBy)} hat eure Antwort geklaut.</p>` : ''}`;
   if (!r.eligible) inner = `<div class="big-icon">👀</div><h1>Auflösung</h1><p class="muted lead">Lösung: ${esc(r.solution)}</p>`;
   else if (r.buzz) {
     if (r.good) inner = `<div class="big-icon">🎉</div><div class="verdict good">Richtig!</div><p>Lösung: <b>${esc(r.solution)}</b></p>`;
@@ -403,14 +439,14 @@ function renderReveal(r) {
     else inner = `<div class="big-icon">💡</div><h1>${esc(r.solution)}</h1>${r.buzzName ? `<p class="muted">${esc(r.buzzName)} hatte gebuzzert.</p>` : '<p class="muted">Niemand hat es erraten.</p>'}`;
     if (r.lostLife) inner += '<p class="p-life">−1 Leben</p>';
   } else {
-    const verdict = r.good ? '<div class="verdict good">Richtig!</div>' : r.answered ? '<div class="verdict bad">Leider falsch</div>' : '<div class="verdict bad">Keine Antwort</div>';
+    const verdict = r.good ? '<div class="verdict good">Richtig!</div>' : r.blockedBy ? '<div class="verdict bad">Gesperrt!</div>' : r.answered ? '<div class="verdict bad">Leider falsch</div>' : '<div class="verdict bad">Keine Antwort</div>';
     inner = `<div class="big-icon">${r.good ? '🎉' : '😬'}</div>${verdict}
       <p class="lead">Lösung: <b>${esc(r.solution)}</b></p>
       ${r.mine !== null ? `<p class="muted">Deine Antwort: ${esc(r.mine)}</p>` : ''}
       ${r.lostLife ? '<p class="p-life">−1 Leben</p>' : ''}`;
   }
-  // Spannung: erst „3-2-1“, dann das Ergebnis (gleiches Timing wie am TV)
-  return `<div class="p-suspense"><span>3</span><span>2</span><span>1</span></div><div class="p-late">${inner}</div>`;
+  // Das Ergebnis erscheint erst, wenn der TV mit dem Auflösen begonnen hat
+  return `<div class="p-wait">Auflösung am TV …</div><div class="p-late">${inner}${extra}</div>`;
 }
 
 function parseNumber(s) {
@@ -473,10 +509,31 @@ function bind() {
       render();
     }
   };
+  const ssend = $('#ssend');
+  if (ssend) {
+    const go = () => {
+      const a = $('#sa').value.trim(), t = $('#st').value.trim();
+      if (!a && !t) { $('#sa').classList.add('err'); return; }
+      send({ a, t });
+    };
+    ssend.onclick = go;
+    $('#sa').onkeydown = e => { if (e.key === 'Enter') $('#st').focus(); };
+    $('#st').onkeydown = e => { if (e.key === 'Enter') go(); };
+  }
+  const useJoker = (kind, target) => { if (client) client.send({ t: 'joker', kind, target, qid: view.q && view.q.id }); };
   document.querySelectorAll('[data-joker]').forEach(b => b.onclick = () => {
-    if (client) client.send({ t: 'joker', kind: b.dataset.joker, qid: view.q && view.q.id });
-    b.disabled = true;
+    const kind = b.dataset.joker;
+    if (kind === 'fifty' || kind === 'time') { useJoker(kind); b.disabled = true; return; }
+    armedJoker = kind; // erst nach Bestätigung setzen
+    render();
   });
+  document.querySelectorAll('[data-jgo]').forEach(b => b.onclick = () => {
+    useJoker(armedJoker, b.dataset.jgo);
+    armedJoker = null;
+    document.querySelectorAll('[data-jgo]').forEach(x => { x.disabled = true; });
+  });
+  const jc = $('[data-jcancel]');
+  if (jc) jc.onclick = () => { armedJoker = null; render(); };
   const dbl = $('#double');
   if (dbl) dbl.onclick = () => {
     if (!armedDouble) { armedDouble = true; lastKey = null; render(); return; }

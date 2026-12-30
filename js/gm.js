@@ -1,5 +1,6 @@
 // Spielleiter-Ansicht auf dem Handy: vier Reiter – Live, Ablauf, Punkte, Mehr.
 import { esc } from './ui.js';
+import { JOKERS } from './model.js';
 
 let tab = 'live';
 try { tab = sessionStorage.getItem('qa-gm-tab') || 'live'; } catch (e) { /* egal */ }
@@ -12,7 +13,7 @@ let appEl = null;
 const openGames = new Set(); // im Reiter „Ablauf“ aufgeklappte Spiele (bleiben bei Aktualisierungen offen)
 const closedGames = new Set();
 
-const JK = { double: '⚡', fifty: '½', time: '⏱' };
+const JK = Object.fromEntries(Object.entries(JOKERS).map(([k, j]) => [k, j.icon]));
 const TABS = [['live', '🎬', 'Live'], ['flow', '🗂', 'Ablauf'], ['points', '🏆', 'Punkte'], ['more', '⚙', 'Mehr']];
 
 const btn = (c, label, cls = '', arg = null, extra = '') =>
@@ -81,13 +82,15 @@ function draw(scrollTop = false) {
 function liveTab(v) {
   const ctrl = v.controls || {};
   const judge = (ctrl.buttons || []).filter(b => (b.cls || '').includes('judge'));
-  const extra = (ctrl.buttons || []).filter(b => !(b.cls || '').includes('judge'));
+  const clock = (ctrl.buttons || []).filter(b => (b.cls || '') === 'clock');
+  const extra = (ctrl.buttons || []).filter(b => !(b.cls || '').includes('judge') && b.cls !== 'clock');
   const primary = ctrl.primary
     ? btn(ctrl.primary.c, ctrl.primary.label, 'primary gm-primary', null, ctrl.primary.disabled ? 'disabled' : '')
     : '';
   return `
     ${judge.length ? `<div class="gm-judge">${judge.map(b => btn(b.c, b.label, `big ${b.cls}`)).join('')}</div>` : ''}
     ${primary}
+    ${clock.length ? `<div class="gm-clock">${clock.map(b => btn(b.c, b.label, 'clock')).join('')}</div>` : ''}
     ${extra.length ? `<div class="gm-row-btns">${extra.map(b => btn(b.c, b.label, 'small')).join('')}</div>` : ''}
     ${phaseCard(v)}
     ${v.next && v.phase !== 'board' ? `<details class="gm-card gm-next"><summary><span class="gm-label">Als Nächstes · ${esc(v.next.label)}</span></summary>
@@ -125,13 +128,13 @@ function phaseCard(v) {
       const dbl = v.players.filter(p => p.doubled).map(p => esc(p.name));
       return card(esc(v.context), `${g.description ? `<div>${esc(g.description)}</div>` : ''}
         <div class="muted sm">Sieg: ${g.points} P${g.type === 'quiz' ? ` · ${g.questions} Fragen` : ''}</div>
-        ${dbl.length ? `<div class="gm-gold">⚡ Verdoppelt: ${dbl.join(', ')}</div>` : ''}${picks}`);
+        ${dbl.length ? `<div class="gm-gold">⚡ Heimlich verdoppelt: ${dbl.join(', ')}</div>` : ''}${picks}`);
     }
     case 'q':
     case 'reveal':
       return questionCard(v);
     case 'tie':
-      return card(`Gleichstand · ${esc(v.tie.label)}`, `<div class="muted sm">${v.tie.hasQuestion ? 'Stechfrage starten oder Sieger direkt festlegen:' : 'Keine Stechfrage übrig – Sieger festlegen:'}</div>
+      return card(`Gleichstand · ${esc(v.tie.label)}`, `<div class="muted sm">${v.tie.hasQuestion ? 'Stechfrage starten oder Sieger direkt festlegen:' : 'Schätzfrage laut stellen, dann den Sieger antippen:'}</div>
         <div class="gm-picks">${v.tie.ids.map(id => {
           const p = v.players.find(x => x.id === id) || { name: '?' };
           return btn('tieWin', `🏆 ${esc(p.name)}`, 'pick', id, `data-confirm="${esc(p.name)} als Sieger festlegen?"`);
@@ -160,12 +163,14 @@ function questionCard(v) {
   const q = v.q, t = v.tools;
   let status;
   if (q.revealed) status = `<span class="gm-pill">Aufgelöst</span><span class="sm">${q.winners && q.winners.length ? `✓ ${esc(q.winners.join(', '))}` : 'Niemand richtig'}</span>`;
+  else if (q.type === 'round') status = q.waiting ? '' : `<span class="gm-pill gold" ${q.locked ? '' : 'id="gm-timer"'}>${q.locked ? 'Zeit um' : ''}</span>`;
   else if (q.waiting) status = '<span class="gm-pill">Medium läuft – Antworten gesperrt</span>';
   else if (q.locked) status = '<span class="gm-pill">Geschlossen</span>';
-  else status = `<span class="gm-pill gold" id="gm-timer"></span>`;
-  if (!q.revealed && !q.buzzType) status += `<span class="sm muted">${q.answered}/${q.eligible} geantwortet</span>`;
+  else status = q.timed ? '<span class="gm-pill gold" id="gm-timer"></span>' : `<span class="gm-pill">${q.paused && !q.buzz ? '⏸ Pause' : 'Ohne Timer'}</span>`;
+  if (!q.revealed && !q.locked && q.steps !== null && q.steps !== undefined) status += `<span class="gm-pill ${q.steps ? 'gold' : ''}">${q.steps ? 'Zeitstrahl läuft' : 'Zeitstrahl steht'}</span>`;
+  if (!q.revealed && !q.buzzType && q.type !== 'round') status += `<span class="sm muted">${q.answered}/${q.eligible} geantwortet</span>`;
 
-  const tools = !q.revealed ? `<div class="gm-tools">
+  const tools = !q.revealed && q.type !== 'round' ? `<div class="gm-tools">
     ${t.resume ? btn('resume', '▶', 'icon', null, 'title="Weiter"') : btn('pause', '⏸', 'icon', null, `title="Pause" ${t.pause ? '' : 'disabled'}`)}
     ${btn('addTime', '+10 s', 'icon', null, t.addTime ? '' : 'disabled')}
     ${btn('lock', '🔒', 'icon', null, `title="Antworten schließen" ${t.lock ? '' : 'disabled'}`)}
@@ -190,6 +195,18 @@ function questionCard(v) {
       `<button class="gm-mark ${x.ok ? 'ok' : ''}" data-cmd="markText" data-arg='${esc(JSON.stringify(x.pid))}' ${q.revealed ? 'disabled' : ''}>
         <span class="gm-mk">${x.ok ? '✓' : '✗'}</span><b>${esc(x.name)}</b><span>${esc(x.text)}</span></button>`).join('')
       : '<div class="muted sm">Noch keine Antworten</div>';
+  } else if (a.kind === 'song') {
+    const part = (x, f, ok, text) => `<button class="gm-mark ${ok ? 'ok' : ''}" data-cmd="markText" data-arg='${esc(JSON.stringify({ pid: x.pid, f }))}' ${q.revealed ? 'disabled' : ''}>
+        <span class="gm-mk">${ok ? '✓' : '✗'}</span><b>${f === 'a' ? 'Interpret' : 'Titel'}</b><span>${esc(text || '–')}</span></button>`;
+    answers = a.items.length ? '<div class="muted sm">Tippe an, was stimmt. Je 1 Punkt.</div>' + a.items.map(x =>
+      `<div class="gm-song"><div class="gm-label">${esc(x.name)}</div>${part(x, 'a', x.ma, x.a)}${part(x, 't', x.mt, x.t)}</div>`).join('')
+      : '<div class="muted sm">Noch keine Antworten</div>';
+  } else if (a.kind === 'round') {
+    answers = `<div class="gm-label mt">Rundensieger antippen</div><div class="gm-picks">${a.items.map(x =>
+      `<button class="btn pick ${x.sel ? 'sel' : ''}" data-cmd="roundPick" data-arg='${esc(JSON.stringify(x.pid))}' style="--c:${x.color}" ${q.revealed ? 'disabled' : ''}>${esc(x.name)} · ${x.score}</button>`).join('')}</div>`;
+  } else if (a.kind === 'year') {
+    answers = `<div class="gm-big">${a.tol ? `± ${a.tol}` : 'exakt'}</div><div class="muted sm">${q.buzz && !q.buzz.result ? `🔔 ${esc(q.buzz.name)} tippt das Jahr ein …` : 'aktueller Spielraum – die App wertet selbst'}</div>`
+      + a.items.map(x => `<div class="gm-opt ${x.ok ? 'ok' : 'bad'}"><b>${esc(x.name)}</b><span class="go-t">${esc(x.text)}</span></div>`).join('');
   } else if (a.kind === 'buzz') {
     answers = q.buzz
       ? `<div class="gm-big">🔔 ${esc(q.buzz.name)}</div>${q.buzz.result ? `<div>${q.buzz.result === 'right' ? '✓ richtig' : '✗ falsch'}</div>` : '<div class="muted sm">Antwort anhören und oben werten</div>'}`
@@ -205,6 +222,7 @@ function questionCard(v) {
     ${hints}
     <div class="gm-status">${status}</div>
     ${tools}
+    ${q.jokers && q.jokers.length ? `<div class="gm-secret"><b>${q.revealed ? 'Joker' : 'Joker – noch geheim'}</b>${q.jokers.map(j => `<div>${esc(j)}</div>`).join('')}</div>` : ''}
     <div class="gm-answers">${answers}</div>
   </section>`;
 }
@@ -297,6 +315,6 @@ function undoLabel(c) {
     adjCorrect: 'Richtige geändert', adjFinal: 'Finalwert geändert', jokerAdj: 'Joker geändert', skip: 'Übersprungen', toBoard: 'Zur Tafel',
     lock: 'Geschlossen', release: 'Freigegeben', startTie: 'Stechfrage', nextFinal: 'Finale', finish: 'Zum Finale', addTime: '+10 s',
     gotoQuestion: 'Gesprungen', standings: 'Zwischenstand', startShow: 'Intro', showNext: 'Intro weiter', skipShow: 'Intro übersprungen',
-    nextHint: 'Hinweis', lobby: 'QR-Code', toEnd: 'Siegerehrung',
+    nextHint: 'Hinweis', endGame: 'Spiel vorzeitig beendet', lobby: 'QR-Code', toEnd: 'Siegerehrung',
   }[c] || c;
 }
