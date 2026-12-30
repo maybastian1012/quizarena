@@ -122,7 +122,7 @@ function phaseCard(v) {
       const g = v.game;
       let picks = '';
       if (v.phase === 'manual') {
-        picks = `<div class="gm-label mt">Sieger antippen</div><div class="gm-picks">${v.players.map(p =>
+        picks = `<div class="gm-label mt">Sieger antippen (bei Gleichstand beide)</div><div class="gm-picks">${v.players.map(p =>
           btn('manualToggle', esc(p.name) + (p.doubled ? ' ⚡' : ''), `pick ${v.manualSel.includes(p.id) ? 'sel' : ''}`, p.id, `style="--c:${p.color}"`)).join('')}</div>`;
       }
       const dbl = v.players.filter(p => p.doubled).map(p => esc(p.name));
@@ -140,7 +140,7 @@ function phaseCard(v) {
           return btn('tieWin', `🏆 ${esc(p.name)}`, 'pick', id, `data-confirm="${esc(p.name)} als Sieger festlegen?"`);
         }).join('')}</div>`);
     case 'gameEnd':
-      return card('Spielende', `<div class="gm-big">🏆 ${esc(v.result.winners)}</div><div class="muted">+${v.result.pts} ${Number(v.result.pts) === 1 ? 'Punkt' : 'Punkte'}</div>`);
+      return card(v.result.tie ? 'Spielende · Gleichstand' : 'Spielende', `<div class="gm-big">${v.result.tie ? '🤝' : '🏆'} ${esc(v.result.winners)}</div><div class="muted">${v.result.tie ? 'je ' : ''}+${v.result.pts} ${Number(v.result.pts) === 1 ? 'Punkt' : 'Punkte'}</div>`);
     case 'standings':
       return card('Zwischenstand', ranking(v));
     case 'finalIntro':

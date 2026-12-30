@@ -166,8 +166,6 @@ function gamePanel(g, i) {
       <div class="section-h"><h3>Fragen <span class="muted">(${g.questions.length})</span></h3>
         ${g.questions.length > 1 ? `<button class="btn small ghost" data-act="toggleAll" data-path="${p}.questions">${g.questions.every(q => openQ.has(q.id)) ? 'Alle zuklappen' : 'Alle aufklappen'}</button>` : ''}</div>
       ${questionList(`${p}.questions`, ALL_TYPES)}
-      <div class="section-h"><h3>Eigene Stechfrage <span class="muted">(optional, sonst aus dem Vorrat)</span></h3></div>
-      ${g.tiebreaker ? questionCard(g.tiebreaker, `${p}.tiebreaker`, 'Stechfrage', null) : `<button class="btn small ghost" data-act="addTie" data-i="${i}">+ Stechfrage (Schätzfrage) hinzufügen</button>`}
     ` : ''}
   </div>`;
 }
@@ -203,7 +201,7 @@ function tiesPanel() {
   return `<div class="panel">
     <div class="panel-kicker">Abschluss</div>
     <h2>Stechfragen-Vorrat</h2>
-    <p class="muted">Werden bei Gleichstand genutzt, wenn ein Spiel keine eigene Stechfrage hat, und im Finale. Wer am nächsten an der Lösung liegt, gewinnt.</p>
+    <p class="muted">Nur für Gleichstand im Finale oder in der Gesamtwertung. Wer am nächsten an der Lösung liegt, gewinnt. Bei Gleichstand in einem Spiel bekommt jeder 1 Punkt.</p>
     ${questionList('tiebreakers', ['estimate'])}
   </div>`;
 }
@@ -223,12 +221,10 @@ function questionList(path, types) {
 function questionCard(q, p, label, pos) {
   const isOpen = openQ.has(q.id);
   const warns = questionWarnings(q);
-  const controls = pos
-    ? `<button class="btn tiny ghost" data-act="move" data-path="${pos.path}" data-i="${pos.j}" data-d="-1" ${pos.j === 0 ? 'disabled' : ''} title="Nach oben">↑</button>
+  const controls = `<button class="btn tiny ghost" data-act="move" data-path="${pos.path}" data-i="${pos.j}" data-d="-1" ${pos.j === 0 ? 'disabled' : ''} title="Nach oben">↑</button>
        <button class="btn tiny ghost" data-act="move" data-path="${pos.path}" data-i="${pos.j}" data-d="1" ${pos.j === pos.len - 1 ? 'disabled' : ''} title="Nach unten">↓</button>
        <button class="btn tiny ghost" data-act="dupQ" data-path="${pos.path}" data-i="${pos.j}" title="Duplizieren">⧉</button>
-       <button class="btn tiny danger" data-act="del" data-path="${pos.path}" data-i="${pos.j}" title="Löschen">✕</button>`
-    : `<button class="btn tiny danger" data-act="delTie" data-path="${p}" title="Löschen">✕</button>`;
+       <button class="btn tiny danger" data-act="del" data-path="${pos.path}" data-i="${pos.j}" title="Löschen">✕</button>`;
   return `<div class="q ${isOpen ? 'open' : ''}" data-qpath="${p}">
     <div class="q-head" data-act="toggleQ" data-id="${q.id}">
       <span class="q-num">${label}</span><span class="q-ic" title="${QUESTION_TYPES[q.type]}">${TYPE_ICONS[q.type]}</span>
@@ -624,16 +620,6 @@ function onClick(e) {
       if (path === 'games') sel = quiz.games[Math.min(i, quiz.games.length - 1)] ? 'g:' + quiz.games[Math.min(i, quiz.games.length - 1)].id : 'settings';
       break;
     }
-    case 'addTie': {
-      const q = newQuestion('estimate');
-      quiz.games[i].tiebreaker = q;
-      openQ.add(q.id);
-      break;
-    }
-    case 'delTie':
-      if (!confirm('Stechfrage löschen?')) return;
-      set(path, null);
-      break;
     case 'imgDel':
       set(path + '.image', null);
       break;

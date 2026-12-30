@@ -873,14 +873,17 @@ function finishGameQuestions() {
   S.game.standings = st;
   if (!st.length) { S.phase = 'board'; update(); return; }
   const top = st.filter(x => x.n === st[0].n).map(x => x.pid);
-  if (top.length === 1) awardGame(top);
-  else { S.tie = { context: 'game', pids: top }; S.phase = 'tie'; update(); }
+  awardGame(top);
 }
+
+// Mehrere Sieger = Gleichstand: jeder bekommt 1 Punkt, Verdoppeln gilt nur bei einem Sieg
+const TIE_POINTS = 1;
 
 function awardGame(winners) {
   const g = curGame();
-  const base = Number(g.points) || 0;
-  const dbl = S.game.doubled || {};
+  const tie = winners.length > 1;
+  const base = tie ? TIE_POINTS : Number(g.points) || 0;
+  const dbl = tie ? {} : S.game.doubled || {};
   const pts = {};
   revokeResult(S.game.idx); // nie doppelt vergeben
   winners.forEach(pid => {
@@ -888,7 +891,7 @@ function awardGame(winners) {
     S.totals[pid] = (S.totals[pid] || 0) + pts[pid];
     shiftHeadStart(pid, pts[pid]);
   });
-  S.results[S.game.idx] = { winners, points: base, pts, doubled: Object.keys(dbl) };
+  S.results[S.game.idx] = { winners, points: base, pts, tie, doubled: Object.keys(dbl) };
   S.lastWinners = winners;
   S.tie = null;
   S.phase = 'gameEnd';
@@ -897,11 +900,9 @@ function awardGame(winners) {
   update();
 }
 
-// ---------------------------------------------------------------- Stechfrage
+// ---------------------------------------------------------------- Stechfrage (nur Finale und Gesamtwertung)
 
 function pickTieQuestion() {
-  const g = curGame();
-  if (S.tie.context === 'game' && g && g.tiebreaker && !S.usedTie.includes(g.tiebreaker.id)) return g.tiebreaker;
   return S.quiz.tiebreakers.find(t => !S.usedTie.includes(t.id)) || null;
 }
 
@@ -921,10 +922,8 @@ function resolveTie() {
 }
 
 function finishTie(pid) {
-  const ctx = S.tie.context;
   S.tie = null;
-  if (ctx === 'game') awardGame([pid]);
-  else setChampion(pid);
+  setChampion(pid);
 }
 
 // ---------------------------------------------------------------- Finale
@@ -1150,7 +1149,8 @@ function viewFor(pid) {
       const r = S.results[S.game.idx];
       const won = r && r.winners.includes(pid);
       const got = r && r.pts ? r.pts[pid] : r && r.points;
-      Object.assign(v, won
+      if (r && r.tie) Object.assign(v, { icon: '🤝', title: 'Gleichstand!', sub: won ? `+${pointsLabel(got)} für jeden` : `${listNames(r.winners)}: je ${pointsLabel(r.points)}` });
+      else Object.assign(v, won
         ? { icon: '🏆', title: 'Spiel gewonnen!', sub: `+${pointsLabel(got)}${r.doubled && r.doubled.includes(pid) ? ' (verdoppelt ⚡)' : ''}` }
         : { icon: '👏', title: r ? `${listNames(r.winners)} gewinnt` : 'Spiel beendet', sub: g.title });
       break;
@@ -1455,6 +1455,12 @@ function renderBoard() {
     if (r) {
       const p = P(r.winners[0]);
       const got = r.pts ? r.pts[r.winners[0]] : r.points;
+      if (r.tie) {
+        return `<div class="tile done tied">
+        <span class="pts">je ${got} P</span>
+        <span class="t-av">${r.winners.map(pid => avatar(P(pid), 'md')).join('')}</span>
+        <span class="w" data-fit="10">${esc(g.title)}</span><span class="w2">Gleichstand</span></div>`;
+      }
       return `<div class="tile done" style="--c:${p.color}">
         <span class="pts">${got} P${r.doubled && r.doubled.includes(r.winners[0]) ? ' ⚡' : ''}</span>
         <span class="t-av">${avatar(p, 'md')}</span>
@@ -1744,14 +1750,14 @@ function renderManual() {
     <div class="big" data-fit="20">${esc(g.title)}</div>
     ${g.description ? `<div class="mid muted manual-desc">${esc(g.description)}</div>` : ''}
     ${timerHtml}
-    <div class="muted">Sieger antippen:</div>
+    <div class="muted">Sieger antippen (bei Gleichstand beide):</div>
     <div class="pick-grid">${pids().map(pid => `<button class="pick ${manualSel.has(pid) ? 'sel' : ''}" data-pick="${pid}" style="--c:${P(pid).color}">${avatar(P(pid), 'sm')} ${esc(nameOf(pid))}</button>`).join('')}</div>
   </div>`;
 }
 
 function renderTie() {
   const ctx = S.tie.context;
-  const label = ctx === 'game' ? curGame().title : ctx === 'final' ? (S.quiz.final.title || 'Finale') : 'Gesamtwertung';
+  const label = ctx === 'final' ? (S.quiz.final.title || 'Finale') : 'Gesamtwertung';
   const hasQ = !!pickTieQuestion();
   return `${top(`<b>${esc(label)}</b>`, 'Gleichstand')}
   <div class="center col">
@@ -1774,9 +1780,9 @@ function renderGameEnd() {
   <div class="center col">
     ${hero(`
       <div class="h-av">${r.winners.map(pid => avatar(P(pid), 'lg')).join('')}</div>
-      <div class="h-title" data-fit="16" style="color:${p.color}">${esc(listNames(r.winners))}</div>
-      <div class="h-sub">gewinnt „${esc(g.title)}“</div>
-      <div class="h-pill">+${pointsLabel(got)}${doubled ? ' · ⚡ verdoppelt' : ''}</div>`, 'win-hero')}
+      <div class="h-title" data-fit="16" style="color:${r.tie ? 'var(--accent-l)' : p.color}">${r.tie ? 'Gleichstand!' : esc(listNames(r.winners))}</div>
+      <div class="h-sub">${r.tie ? `${esc(listNames(r.winners))} in` : 'gewinnt'} „${esc(g.title)}“</div>
+      <div class="h-pill">${r.tie ? 'je ' : ''}+${pointsLabel(got)}${doubled ? ' · ⚡ verdoppelt' : ''}</div>`, 'win-hero')}
   </div>`;
 }
 
@@ -2049,7 +2055,7 @@ function gmView() {
     v.game = { title: g.title, description: g.description, points: g.points, type: g.type, questions: g.questions.length };
   }
   if (S.phase === 'manual') v.manualSel = [...manualSel];
-  if (S.phase === 'tie') v.tie = { ids: S.tie.pids.slice(), label: S.tie.context === 'game' ? g.title : 'Finale/Gesamt', hasQuestion: !!pickTieQuestion() };
+  if (S.phase === 'tie') v.tie = { ids: S.tie.pids.slice(), label: S.tie.context === 'final' ? 'Finale' : 'Gesamtwertung', hasQuestion: !!pickTieQuestion() };
   if ((S.phase === 'q' || S.phase === 'reveal') && q) {
     const qu = q.question;
     v.q = {
@@ -2071,7 +2077,7 @@ function gmView() {
   }
   if (S.phase === 'gameEnd') {
     const r = S.results[S.game.idx];
-    v.result = { winners: listNames(r.winners), pts: r.pts ? r.pts[r.winners[0]] : r.points };
+    v.result = { winners: listNames(r.winners), pts: r.pts ? r.pts[r.winners[0]] : r.points, tie: !!r.tie };
   }
   if (S.phase === 'end' || S.phase === 'stats') v.champion = S.champion ? nameOf(S.champion) : null;
   return v;
@@ -2152,8 +2158,7 @@ function controlsModel() {
     case 'manual':
       if (Number(g.timer)) buttons.push({ c: 'mtimer', label: S.manualTimer ? 'Timer neu starten' : 'Timer starten', live: true });
       buttons.push({ c: 'toBoard', label: 'Abbrechen', cls: 'ghost' });
-      if (manualSel.size >= 2) buttons.push({ c: 'manualTie', label: 'Stechfrage zwischen Auswahl', live: true });
-      primary = { label: 'Sieger bestätigen', c: 'manualWin', disabled: manualSel.size !== 1 };
+      primary = { label: manualSel.size > 1 ? 'Gleichstand: je 1 Punkt' : 'Sieger bestätigen', c: 'manualWin', disabled: !manualSel.size };
       break;
     case 'tie':
       primary = { label: 'Stechfrage starten', c: 'startTie', disabled: !pickTieQuestion() };
@@ -2203,7 +2208,7 @@ function renderControls() {
 }
 
 const UNDOABLE = new Set(['toBoard', 'toEnd', 'nextGame', 'finish', 'beginGame', 'release', 'lock', 'reveal', 'buzzRight', 'buzzWrong',
-  'afterReveal', 'manualWin', 'manualTie', 'startTie', 'nextFinal', 'skip', 'addTime', 'toBoardFromEnd', 'standings',
+  'afterReveal', 'manualWin', 'startTie', 'nextFinal', 'skip', 'addTime', 'toBoardFromEnd', 'standings',
   'startShow', 'showNext', 'skipShow', 'nextHint', 'endGame']);
 
 function command(c) {
@@ -2239,7 +2244,6 @@ function command(c) {
     case 'afterReveal': afterReveal(); break;
     case 'mtimer': S.manualTimer = { end: Date.now() + Number(curGame().timer) * 1000 }; manualEndPlayed = false; lastTick = null; sfx('start'); update(); break;
     case 'manualWin': awardGame([...manualSel]); break;
-    case 'manualTie': S.tie = { context: 'game', pids: [...manualSel] }; S.phase = 'tie'; update(); break;
     case 'startTie': startTie(); break;
     case 'nextFinal': nextFinalQuestion(); break;
     case 'mute': toggleMute(); renderControls(); broadcast(); break;
