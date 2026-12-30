@@ -45,6 +45,12 @@ Lobby (QR-Code, Selfie freiwillig) → Intro (Titel, Spieler einzeln vorgestellt
 - **Mehr:** Pause, +10 s, Antworten schließen, Überspringen, Rückgängig, Ton, Intro überspringen, QR-Code am TV
 - Solange ein Spielleiter-Handy verbunden ist, blendet der TV seine Steuerleiste aus (Maus bewegen oder H)
 
+## Zeit
+
+- Fragen laufen ohne Zeitlimit. „Timer starten“ (Taste T) gibt noch 30 Sekunden, danach sind die Antworten zu; „+10 s“ verlängert
+- Jahreszahl: „Zeitstrahl starten“ (Taste S) lässt den Spielraum wachsen, der Timer ist ein eigener Knopf
+- Eigene Zeiten haben nur Runden (Timer) und „Bild aufdecken“ (bis das Bild scharf ist); Hinweise erscheinen weiter von selbst
+
 ## Fragetypen
 
 - Multiple Choice, Wahr/Falsch (antippen, dann bestätigen), Schätzfrage (Zahlenstrahl bei der Auflösung)
@@ -53,11 +59,19 @@ Lobby (QR-Code, Selfie freiwillig) → Intro (Titel, Spieler einzeln vorgestellt
 - Bild aufdecken: Bild wird von verpixelt zu scharf; per Buzzer oder Freitext
 - Freitext: alle tippen, Vorschlag automatisch (Tippfehler-tolerant), Spielleiter hakt ab
 - Höher oder tiefer: Startwert bekannt, mehr oder weniger?
+- Jahreszahl (Buzzer): erst zählt nur das exakte Jahr, nach „Zeitstrahl starten“ wächst der Spielraum; wer buzzert, hat 20 s zum Eintippen; exakt = 2 Punkte, falsch = für diese Frage raus
+- Song erkennen: Interpret und Titel getrennt, je 1 Punkt; Spielleiter hakt beides einzeln ab (Musik läuft extern, z. B. Spotify)
+- Runde: für Best-of-Spiele ohne Handy, Spielleiter tippt den Rundensieger an; „Spiel schon entschieden“ beendet vorzeitig
+- Fragetyp lässt sich im Editor nachträglich ändern, Bilder lassen sich mit Strg+V einfügen
 - Jede Frage: Bild, Video/Audio (mit Start/Ende) oder YouTube-Link, Moderationsnotiz
 
 ## Joker (Anzahl pro Abend beim Einrichten)
 
-⚡ Verdoppeln · ½ 50:50 · ⏱ Zusatzzeit (+10 s)
+⚡ Spiel verdoppeln · 🕵 Antwort klauen · 🚫 Gegner sperren · ✌ Frage doppelt · ½ 50:50 · ⏱ Zusatzzeit (+10 s)
+
+- Alle Joker sind verdeckt: nur das eigene Handy und der Spielleiter sehen sie, der TV zeigt sie erst bei der Auflösung (Verdoppeln am Spielende)
+- Klauen und Sperren gehen nicht bei Buzzer-Fragen; Klauen, Sperren und Frage doppelt nur in der Vorrunde, je Team höchstens einer pro Frage
+- Frage wiederholen, überspringen oder Rückgängig gibt eingesetzte Joker zurück
 
 ## Excel
 
