@@ -51,6 +51,12 @@ Lobby (QR-Code, Selfie freiwillig) → Intro (Titel, Spieler einzeln vorgestellt
 - Jahreszahl: „Zeitstrahl starten“ (Taste S) lässt den Spielraum wachsen, der Timer ist ein eigener Knopf
 - Eigene Zeiten haben nur Runden (Timer) und „Bild aufdecken“ (bis das Bild scharf ist); Hinweise erscheinen weiter von selbst
 
+## Gleichstand
+
+- In einem Spiel: jeder Gleichplatzierte bekommt 1 Punkt, ohne Stechfrage; Verdoppeln wirkt nur bei einem Sieg
+- Manuelles Spiel: mehrere Sieger antippen = Gleichstand
+- Finale und Gesamtwertung: Stechfrage oder Sieger per Knopf festlegen
+
 ## Fragetypen
 
 - Multiple Choice, Wahr/Falsch (antippen, dann bestätigen), Schätzfrage (Zahlenstrahl bei der Auflösung)
